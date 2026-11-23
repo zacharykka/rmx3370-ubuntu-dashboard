@@ -6,6 +6,7 @@ import os
 import socket
 import struct
 import subprocess
+import threading
 import time
 from typing import Any
 
@@ -21,20 +22,42 @@ SVC_WDA = 26
 
 NODE_MPSS = 3
 
+_QRTR_LOCK = threading.Lock()
+_QRTR_PORT_CACHE: dict[tuple[int, int], int] = {}
+_QRTR_CACHE_TS = 0.0
+_QRTR_CACHE_TTL = 120.0
+
+
+def invalidate_qrtr_cache() -> None:
+    global _QRTR_CACHE_TS
+    with _QRTR_LOCK:
+        _QRTR_PORT_CACHE.clear()
+        _QRTR_CACHE_TS = 0.0
+
+
+def _refresh_qrtr_cache(node: int = NODE_MPSS) -> None:
+    global _QRTR_CACHE_TS
+    out = subprocess.check_output(["qrtr-lookup"], text=True, stderr=subprocess.DEVNULL)
+    found: dict[tuple[int, int], int] = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[0].isdigit() and parts[3].isdigit() and parts[4].isdigit():
+            found[(int(parts[3]), int(parts[0]))] = int(parts[4])
+    _QRTR_PORT_CACHE.update(found)
+    _QRTR_CACHE_TS = time.monotonic()
+
 
 def ensure_mhi0_qrtr(node: int = NODE_MPSS) -> None:
     """Safely rebind mhi0_IPCR (never Wi-Fi mhi1_IPCR) if MPSS QMI services are missing."""
-    try:
-        out = subprocess.check_output(["qrtr-lookup"], text=True, stderr=subprocess.DEVNULL)
-        if any(
-            len(line.split()) >= 5
-            and line.split()[0] == str(SVC_UIM)
-            and line.split()[3] == str(node)
-            for line in out.splitlines()
-        ):
+    with _QRTR_LOCK:
+        if (node, SVC_UIM) in _QRTR_PORT_CACHE and (time.monotonic() - _QRTR_CACHE_TS) < _QRTR_CACHE_TTL:
             return
-    except Exception:
-        pass
+        try:
+            _refresh_qrtr_cache(node)
+            if (node, SVC_UIM) in _QRTR_PORT_CACHE:
+                return
+        except Exception:
+            pass
 
     unbind = "/sys/bus/mhi/drivers/qcom_mhi_qrtr/unbind"
     bind = "/sys/bus/mhi/drivers/qcom_mhi_qrtr/bind"
@@ -46,17 +69,23 @@ def ensure_mhi0_qrtr(node: int = NODE_MPSS) -> None:
             with open(bind, "w", encoding="utf-8") as fh:
                 fh.write("mhi0_IPCR")
             time.sleep(1.0)
+            invalidate_qrtr_cache()
         except OSError:
             pass
 
 
 def find_qrtr_port(service_id: int, node: int = NODE_MPSS) -> int:
+    now = time.monotonic()
+    with _QRTR_LOCK:
+        if (now - _QRTR_CACHE_TS) < _QRTR_CACHE_TTL and (node, service_id) in _QRTR_PORT_CACHE:
+            return _QRTR_PORT_CACHE[(node, service_id)]
     ensure_mhi0_qrtr(node)
-    out = subprocess.check_output(["qrtr-lookup"], text=True, stderr=subprocess.DEVNULL)
-    for line in out.splitlines():
-        parts = line.split()
-        if len(parts) >= 5 and parts[0] == str(service_id) and parts[3] == str(node):
-            return int(parts[4])
+    with _QRTR_LOCK:
+        if (node, service_id) not in _QRTR_PORT_CACHE:
+            _refresh_qrtr_cache(node)
+        port = _QRTR_PORT_CACHE.get((node, service_id))
+        if port is not None:
+            return port
     raise RuntimeError(f"QRTR service {service_id} not found on node {node}")
 
 

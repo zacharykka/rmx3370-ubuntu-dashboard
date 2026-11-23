@@ -34,20 +34,19 @@ export const EsimTab: React.FC<Props> = ({ onConfirm, onToast }) => {
   const [editingIccid, setEditingIccid] = React.useState<string | null>(null);
   const [nicknameInput, setNicknameInput] = React.useState("");
 
-  const load = React.useCallback(async (targetSlot: number) => {
+  const load = React.useCallback(async (targetSlot: number, refresh = false) => {
     setLoading(true);
     setErrorMsg("");
     try {
-      const [chipData, profData, notifData] = await Promise.all([
-        apiRequest<EsimChipInfo>(`/api/esim/chip?slot=${targetSlot}`),
-        apiRequest<{ profiles: EsimProfile[] }>(`/api/esim/profiles?slot=${targetSlot}`),
-        apiRequest<{ notifications: EsimNotification[] }>(
-          `/api/esim/notifications?slot=${targetSlot}`
-        ),
-      ]);
-      setChip(chipData);
-      setProfiles(profData.profiles || []);
-      setNotifications(notifData.notifications || []);
+      const url = `/api/esim/overview?slot=${targetSlot}${refresh ? "&refresh=1" : ""}`;
+      const data = await apiRequest<{
+        chip: EsimChipInfo;
+        profiles: EsimProfile[];
+        notifications: EsimNotification[];
+      }>(url);
+      setChip(data.chip);
+      setProfiles(data.profiles || []);
+      setNotifications(data.notifications || []);
     } catch (err) {
       setChip(null);
       setProfiles([]);
@@ -59,7 +58,7 @@ export const EsimTab: React.FC<Props> = ({ onConfirm, onToast }) => {
   }, []);
 
   React.useEffect(() => {
-    void load(slot);
+    void load(slot, false);
   }, [slot, load]);
 
   const handleQrFile = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -210,7 +209,7 @@ export const EsimTab: React.FC<Props> = ({ onConfirm, onToast }) => {
           ))}
         </div>
         <button
-          onClick={() => void load(slot)}
+          onClick={() => void load(slot, true)}
           disabled={loading}
           className="dash-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs disabled:opacity-50"
         >

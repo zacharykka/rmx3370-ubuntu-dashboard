@@ -7,6 +7,7 @@ import os
 import struct
 import subprocess
 import threading
+import time
 from typing import Any
 
 from .qmi_client import NODE_MPSS, SVC_UIM, QmiServiceSocket
@@ -66,6 +67,48 @@ class EsimManager:
         self.lpac_bin = lpac_bin
         self.node = node
         self._lock = threading.Lock()
+        self._cache_lock = threading.Lock()
+        self._overview_cache: dict[int, tuple[float, dict[str, Any] | None, str | None]] = {}
+        self._cache_ttl = 60.0
+
+    def invalidate_cache(self, slot: int | None = None) -> None:
+        with self._cache_lock:
+            if slot is None:
+                self._overview_cache.clear()
+            else:
+                self._overview_cache.pop(slot, None)
+
+    def overview(self, slot: int = 1, force_refresh: bool = False) -> dict[str, Any]:
+        """Return combined {slot, chip, profiles, notifications} with 60s per-slot caching."""
+        now = time.monotonic()
+        if not force_refresh:
+            with self._cache_lock:
+                entry = self._overview_cache.get(slot)
+                if entry is not None and (now - entry[0]) < self._cache_ttl:
+                    _ts, cached_data, cached_err = entry
+                    if cached_err is not None:
+                        raise RuntimeError(cached_err)
+                    if cached_data is not None:
+                        return cached_data
+
+        try:
+            chip = self.chip_info(slot)
+            profiles = self.list_profiles(slot)
+            notifications = self.list_notifications(slot)
+            data = {
+                "slot": slot,
+                "chip": chip,
+                "profiles": profiles,
+                "notifications": notifications,
+            }
+            with self._cache_lock:
+                self._overview_cache[slot] = (time.monotonic(), data, None)
+            return data
+        except Exception as exc:
+            err_msg = str(exc)
+            with self._cache_lock:
+                self._overview_cache[slot] = (time.monotonic(), None, err_msg)
+            raise
 
     def _run_lpac(self, args: list[str], slot: int = 1, timeout: int = 120) -> dict[str, Any]:
         if not os.path.isfile(self.lpac_bin):
@@ -194,27 +237,37 @@ class EsimManager:
             args.extend(["-c", confirmation_code.strip()])
         if imei.strip():
             args.extend(["-i", imei.strip()])
-        return self._run_lpac(args, slot=slot, timeout=180)
+        res = self._run_lpac(args, slot=slot, timeout=180)
+        self.invalidate_cache(slot)
+        return res
 
     def enable_profile(self, iccid: str, slot: int = 1, refresh: bool = True) -> dict[str, Any]:
         args = ["profile", "enable", iccid.strip()]
         if not refresh:
             args.append("--no-refresh")
-        return self._run_lpac(args, slot=slot, timeout=30)
+        res = self._run_lpac(args, slot=slot, timeout=30)
+        self.invalidate_cache(slot)
+        return res
 
     def disable_profile(self, iccid: str, slot: int = 1, refresh: bool = True) -> dict[str, Any]:
         args = ["profile", "disable", iccid.strip()]
         if not refresh:
             args.append("--no-refresh")
-        return self._run_lpac(args, slot=slot, timeout=30)
+        res = self._run_lpac(args, slot=slot, timeout=30)
+        self.invalidate_cache(slot)
+        return res
 
     def delete_profile(self, iccid: str, slot: int = 1) -> dict[str, Any]:
-        return self._run_lpac(["profile", "delete", iccid.strip()], slot=slot, timeout=30)
+        res = self._run_lpac(["profile", "delete", iccid.strip()], slot=slot, timeout=30)
+        self.invalidate_cache(slot)
+        return res
 
     def set_nickname(self, iccid: str, nickname: str, slot: int = 1) -> dict[str, Any]:
-        return self._run_lpac(
+        res = self._run_lpac(
             ["profile", "nickname", iccid.strip(), nickname.strip()], slot=slot, timeout=20
         )
+        self.invalidate_cache(slot)
+        return res
 
     def list_notifications(self, slot: int = 1) -> list[dict[str, Any]]:
         res = self._run_lpac(["notification", "list"], slot=slot, timeout=20)
@@ -230,7 +283,11 @@ class EsimManager:
             args.append("-a")
         if remove:
             args.append("-r")
-        return self._run_lpac(args, slot=slot, timeout=60)
+        res = self._run_lpac(args, slot=slot, timeout=60)
+        self.invalidate_cache(slot)
+        return res
 
     def remove_notification(self, seq_number: int, slot: int = 1) -> dict[str, Any]:
-        return self._run_lpac(["notification", "remove", str(seq_number)], slot=slot, timeout=20)
+        res = self._run_lpac(["notification", "remove", str(seq_number)], slot=slot, timeout=20)
+        self.invalidate_cache(slot)
+        return res

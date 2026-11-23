@@ -222,14 +222,17 @@ class AtDualSimClient:
             return b"+CMTI:" in chunk
 
     def query_slot_network(self, slot: int) -> dict[str, Any]:
-        """Query registration, operator, RAT, signal strength, and SMS storage for a SIM slot."""
+        """Query registration, operator, RAT, and signal strength for a SIM slot in one AT round-trip."""
         with self._lock:
             self.select_slot_unlocked(slot)
-            creg_out = self._cmd_unlocked("AT+CREG?", timeout=1.5)
-            cereg_out = self._cmd_unlocked("AT+CEREG?", timeout=1.5)
-            cops_out = self._cmd_unlocked("AT+COPS?", timeout=2.0)
-            csq_out = self._cmd_unlocked("AT+CSQ", timeout=1.5)
-            cpms_out = self._cmd_unlocked('AT+CPMS="MT","MT","MT"', timeout=1.5)
+            combined = self._cmd_unlocked("AT+CREG?;+CEREG?;+COPS?;+CSQ", timeout=2.0)
+            if "OK" in combined and "+CREG:" in combined:
+                creg_out = cereg_out = cops_out = csq_out = combined
+            else:
+                creg_out = self._cmd_unlocked("AT+CREG?", timeout=1.2)
+                cereg_out = self._cmd_unlocked("AT+CEREG?", timeout=1.2)
+                cops_out = self._cmd_unlocked("AT+COPS?", timeout=1.5)
+                csq_out = self._cmd_unlocked("AT+CSQ", timeout=1.2)
 
         cs_stat = 4
         m_creg = re.search(r"\+CREG:\s*\d+,(\d+)", creg_out)
@@ -264,13 +267,6 @@ class AtDualSimClient:
             if 0 <= rssi <= 31:
                 signal_dbm = -113 + 2 * rssi
 
-        sms_used: int | None = None
-        sms_total: int | None = None
-        m_cpms = re.search(r"\+CPMS:\s*(\d+),(\d+)", cpms_out)
-        if m_cpms:
-            sms_used = int(m_cpms.group(1))
-            sms_total = int(m_cpms.group(2))
-
         return {
             "registration": reg_state,
             "cs_attached": cs_stat in (1, 5),
@@ -280,8 +276,6 @@ class AtDualSimClient:
             "rsrp_dbm": signal_dbm,
             "rsrq_db": None,
             "snr_db": None,
-            "sms_used": sms_used,
-            "sms_total": sms_total,
         }
 
     def list_slot_pdus(self, slot: int) -> tuple[list[tuple[int, int, bytes]], int, int]:
@@ -394,9 +388,17 @@ class ModemController:
         self.poll_seconds = max(2, poll_seconds)
         self._stop_event = threading.Event()
         self._sync_lock = threading.Lock()
+        self._status_cache_lock = threading.Lock()
+        self._status_cache: dict[str, Any] | None = None
+        self._status_cache_ts: float = 0.0
+        self._status_cache_ttl: float = 20.0
         self._assembler = MultipartAssembler(ttl_seconds=90.0)
         self._at = AtDualSimClient(AT_DEVICE)
         self._thread: threading.Thread | None = None
+
+    def invalidate_status_cache(self) -> None:
+        with self._status_cache_lock:
+            self._status_cache_ts = 0.0
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -446,12 +448,14 @@ class ModemController:
             f"WWAN_METRIC={metric}\n"
         )
         WWAN_CONF.write_text(content, encoding="utf-8")
+        self.invalidate_status_cache()
         return self.read_wwan_config()
 
     def wwan_action(self, action: str) -> dict[str, Any]:
         if action not in ("up", "down", "status"):
             raise ValueError("action must be up, down, or status")
         res = _run(["/usr/sbin/bitra-wwan", action], timeout=30.0)
+        self.invalidate_status_cache()
         return {
             "ok": res.returncode == 0,
             "action": action,
@@ -480,43 +484,53 @@ class ModemController:
             self._at.select_slot(slot)
         except Exception as exc:
             logger.warning("AT slot select warning: %s", exc)
+        self.invalidate_status_cache()
         return {"ok": True, "active_at_slot": slot}
 
-    def get_sim_and_cellular_status(self) -> dict[str, Any]:
+    def get_sim_and_cellular_status(self, force_refresh: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        if not force_refresh:
+            with self._status_cache_lock:
+                if (
+                    self._status_cache is not None
+                    and (now - self._status_cache_ts) < self._status_cache_ttl
+                ):
+                    return self._status_cache
+
         ensure_mhi0_qrtr(self.node)
         res = _run(["qmicli", "-d", f"qrtr://{self.node}", "--uim-get-slot-status"], timeout=8.0)
         slots = parse_slot_status_output(res.stdout) if res.returncode == 0 else []
 
-        for slot_info in slots:
-            slot_num = slot_info["slot"]
-            slot_info["msisdn"] = (
-                read_slot_msisdn(slot_num, node=self.node)
-                if slot_info.get("card_status") == "present"
-                else ""
-            )
-            try:
-                net = self._at.query_slot_network(slot_num)
-                # Enrich Slot 1 with detailed QMI 5G NR / LTE RSRP+SNR if available
-                if slot_num == 1:
-                    qmi_net = query_nas_slot_status(1, node=self.node)
-                    if qmi_net.get("rat") in ("5G NR", "4G LTE") and qmi_net.get("rsrp_dbm") is not None:
-                        net["rat"] = qmi_net["rat"]
-                        net["rsrp_dbm"] = qmi_net["rsrp_dbm"]
-                        net["rsrq_db"] = qmi_net.get("rsrq_db")
-                        net["snr_db"] = qmi_net.get("snr_db")
-                    if qmi_net.get("mcc") and not net.get("mcc"):
-                        net["mcc"] = qmi_net["mcc"]
-                        net["mnc"] = qmi_net.get("mnc", "")
-                slot_info["network"] = net
-            except Exception as exc:
-                logger.debug("AT network query failed for slot %d: %s", slot_num, exc)
-                slot_info["network"] = query_nas_slot_status(slot_num, node=self.node)
+        with self._at._lock:
+            for slot_info in slots:
+                slot_num = slot_info["slot"]
+                slot_info["msisdn"] = (
+                    read_slot_msisdn(slot_num, node=self.node)
+                    if slot_info.get("card_status") == "present"
+                    else ""
+                )
+                try:
+                    net = self._at.query_slot_network(slot_num)
+                    # Enrich Slot 1 with detailed QMI 5G NR / LTE RSRP+SNR if available
+                    if slot_num == 1:
+                        qmi_net = query_nas_slot_status(1, node=self.node)
+                        if qmi_net.get("rat") in ("5G NR", "4G LTE") and qmi_net.get("rsrp_dbm") is not None:
+                            net["rat"] = qmi_net["rat"]
+                            net["rsrp_dbm"] = qmi_net["rsrp_dbm"]
+                            net["rsrq_db"] = qmi_net.get("rsrq_db")
+                            net["snr_db"] = qmi_net.get("snr_db")
+                        if qmi_net.get("mcc") and not net.get("mcc"):
+                            net["mcc"] = qmi_net["mcc"]
+                            net["mnc"] = qmi_net.get("mnc", "")
+                    slot_info["network"] = net
+                except Exception as exc:
+                    logger.debug("AT network query failed for slot %d: %s", slot_num, exc)
+                    slot_info["network"] = query_nas_slot_status(slot_num, node=self.node)
 
-        # Leave AT channel resting on configured default slot so unsolicited URCs align cleanly
-        try:
-            self._at.select_slot(self.read_at_sim_slot())
-        except Exception:
-            pass
+            try:
+                self._at.select_slot(self.read_at_sim_slot())
+            except Exception:
+                pass
 
         ip_res = _run(["ip", "-4", "-br", "addr", "show", "dev", "rmnet_data0"], timeout=3.0)
         rmnet_up = ip_res.returncode == 0 and "UP" in ip_res.stdout
@@ -526,7 +540,7 @@ class ModemController:
             if len(parts) >= 3:
                 rmnet_ip = parts[2].split("/")[0]
 
-        return {
+        snapshot = {
             "slots": slots,
             "active_at_slot": self.read_at_sim_slot(),
             "wwan": {
@@ -536,6 +550,10 @@ class ModemController:
                 "config": self.read_wwan_config(),
             },
         }
+        with self._status_cache_lock:
+            self._status_cache = snapshot
+            self._status_cache_ts = time.monotonic()
+        return snapshot
 
     # --- Dual-SIM AT+PDU SMS Engine ---
 
@@ -656,6 +674,7 @@ class ModemController:
 
     def _background_loop(self) -> None:
         last_poll = 0.0
+        last_status_warm = 0.0
         while not self._stop_event.is_set():
             now = time.monotonic()
             if now - last_poll >= self.poll_seconds:
@@ -666,6 +685,13 @@ class ModemController:
                 for slot, partial in self._assembler.flush_expired(now):
                     self._store_and_notify(slot=slot, msg=partial, source="at-partial")
                 last_poll = now
+
+            if now - last_status_warm >= 18.0:
+                try:
+                    self.get_sim_and_cellular_status(force_refresh=True)
+                except Exception as exc:
+                    logger.debug("SIM status background refresh error: %s", exc)
+                last_status_warm = time.monotonic()
 
             try:
                 got_urc = self._at.poll_unsolicited(wait_seconds=0.25)

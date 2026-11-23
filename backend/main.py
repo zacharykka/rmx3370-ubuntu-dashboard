@@ -74,9 +74,19 @@ async def lifespan(_app: FastAPI):
             config.path,
         )
     modem.start()
+    # Warm eSIM Slot 1 overview cache in background so first tab switch is instant
+    asyncio.create_task(asyncio.to_thread(_warm_esim_cache))
     yield
     _shutdown_event.set()
     modem.stop()
+
+
+def _warm_esim_cache() -> None:
+    for slot in (1, 2):
+        try:
+            esim.overview(slot=slot, force_refresh=True)
+        except Exception:
+            pass
 
 
 app = FastAPI(title="RMX3370 Ubuntu Dashboard", version="1.0.0", lifespan=lifespan)
@@ -271,8 +281,8 @@ async def api_stream(request: Request) -> StreamingResponse:
 
 
 @app.get("/api/sim/status", dependencies=[Depends(auth_guard)])
-async def api_sim_status() -> dict[str, Any]:
-    return await asyncio.to_thread(modem.get_sim_and_cellular_status)
+async def api_sim_status(refresh: bool = False) -> dict[str, Any]:
+    return await asyncio.to_thread(modem.get_sim_and_cellular_status, refresh)
 
 
 @app.post("/api/sim/switch-at-slot", dependencies=[Depends(auth_guard)])
@@ -302,6 +312,14 @@ async def api_wwan_action(body: WwanActionRequest) -> dict[str, Any]:
 
 
 # --- eSIM (lpac over QMI QRTR) ---
+
+
+@app.get("/api/esim/overview", dependencies=[Depends(auth_guard)])
+async def api_esim_overview(slot: int = 1, refresh: bool = False) -> dict[str, Any]:
+    try:
+        return await asyncio.to_thread(esim.overview, slot, refresh)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.get("/api/esim/chip", dependencies=[Depends(auth_guard)])
@@ -334,7 +352,9 @@ async def api_esim_download(body: EsimDownloadRequest) -> dict[str, Any]:
 @app.post("/api/esim/profiles/enable", dependencies=[Depends(auth_guard)])
 async def api_esim_enable(body: EsimProfileActionRequest) -> dict[str, Any]:
     try:
-        return await asyncio.to_thread(esim.enable_profile, body.iccid, body.slot, body.refresh)
+        res = await asyncio.to_thread(esim.enable_profile, body.iccid, body.slot, body.refresh)
+        modem.invalidate_status_cache()
+        return res
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -342,7 +362,9 @@ async def api_esim_enable(body: EsimProfileActionRequest) -> dict[str, Any]:
 @app.post("/api/esim/profiles/disable", dependencies=[Depends(auth_guard)])
 async def api_esim_disable(body: EsimProfileActionRequest) -> dict[str, Any]:
     try:
-        return await asyncio.to_thread(esim.disable_profile, body.iccid, body.slot, body.refresh)
+        res = await asyncio.to_thread(esim.disable_profile, body.iccid, body.slot, body.refresh)
+        modem.invalidate_status_cache()
+        return res
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -350,7 +372,9 @@ async def api_esim_disable(body: EsimProfileActionRequest) -> dict[str, Any]:
 @app.post("/api/esim/profiles/delete", dependencies=[Depends(auth_guard)])
 async def api_esim_delete(body: EsimProfileActionRequest) -> dict[str, Any]:
     try:
-        return await asyncio.to_thread(esim.delete_profile, body.iccid, body.slot)
+        res = await asyncio.to_thread(esim.delete_profile, body.iccid, body.slot)
+        modem.invalidate_status_cache()
+        return res
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

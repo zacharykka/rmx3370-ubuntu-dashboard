@@ -20,21 +20,25 @@ export const SimTab: React.FC<Props> = ({ onConfirm, onToast }) => {
   });
   const [actionOut, setActionOut] = React.useState("");
 
-  const load = React.useCallback(async () => {
-    setLoading(true);
-    try {
-      const data = await apiRequest<SimCellularStatus>("/api/sim/status");
-      setStatus(data);
-      setWwanForm(data.wwan.config);
-    } catch (err) {
-      onToast((err as Error).message, "err");
-    } finally {
-      setLoading(false);
-    }
-  }, [onToast]);
+  const load = React.useCallback(
+    async (refresh = false) => {
+      setLoading(true);
+      try {
+        const url = refresh ? "/api/sim/status?refresh=1" : "/api/sim/status";
+        const data = await apiRequest<SimCellularStatus>(url);
+        setStatus(data);
+        setWwanForm(data.wwan.config);
+      } catch (err) {
+        onToast((err as Error).message, "err");
+      } finally {
+        setLoading(false);
+      }
+    },
+    [onToast]
+  );
 
   React.useEffect(() => {
-    void load();
+    void load(false);
   }, [load]);
 
   const handleSwitchAtSlot = (slot: number) => {
@@ -98,7 +102,7 @@ export const SimTab: React.FC<Props> = ({ onConfirm, onToast }) => {
           SDX55M 双卡槽状态
         </h2>
         <button
-          onClick={() => void load()}
+          onClick={() => void load(true)}
           disabled={loading}
           className="dash-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs disabled:opacity-50"
         >
