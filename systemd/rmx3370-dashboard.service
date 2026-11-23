@@ -1,0 +1,16 @@
+[Unit]
+Description=RMX3370 Ubuntu 24.04 Device & SIM/eSIM Dashboard
+After=network-online.target ModemManager.service qrtr-ns.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/rmx3370-dashboard
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -m uvicorn backend.main:app --host 0.0.0.0 --port 8088 --log-level info --timeout-graceful-shutdown 3
+TimeoutStopSec=5
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

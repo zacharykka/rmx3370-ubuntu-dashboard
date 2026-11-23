@@ -1,0 +1,236 @@
+"""Native eSIM LPA manager using lpac stdio APDU bridged directly to QMI UIM over QRTR."""
+
+from __future__ import annotations
+
+import json
+import os
+import struct
+import subprocess
+import threading
+from typing import Any
+
+from .qmi_client import NODE_MPSS, SVC_UIM, QmiServiceSocket
+
+
+class QmiUimApduBridge:
+    """Implements ISO 7816-4 logical channel & APDU transport over QMI SVC_UIM."""
+
+    def __init__(self, slot: int = 1, node: int = NODE_MPSS) -> None:
+        self.slot = slot
+        self.client = QmiServiceSocket(SVC_UIM, node=node, timeout=15.0)
+        self.active_channel = 0
+
+    def close(self) -> None:
+        if self.active_channel > 0:
+            try:
+                self.close_channel(self.active_channel)
+            except Exception:
+                pass
+        self.client.close()
+
+    def open_channel(self, aid_bytes: bytes) -> int:
+        tlvs = [(0x01, struct.pack("<B", self.slot))]
+        if aid_bytes:
+            tlvs.append((0x10, struct.pack("<B", len(aid_bytes)) + aid_bytes))
+        rc, err, res = self.client.rpc(0x0042, tlvs)
+        if rc != 0 or 0x10 not in res:
+            raise RuntimeError(f"QMI UIM open logical channel failed (rc={rc}, err=0x{err:x})")
+        self.active_channel = res[0x10][0]
+        return self.active_channel
+
+    def close_channel(self, channel: int) -> None:
+        self.client.rpc(
+            0x003F,
+            [(0x01, struct.pack("<B", self.slot)), (0x11, struct.pack("<B", channel))],
+        )
+        if channel == self.active_channel:
+            self.active_channel = 0
+
+    def send_apdu(self, apdu_bytes: bytes) -> bytes:
+        tlvs = [
+            (0x01, struct.pack("<B", self.slot)),
+            (0x02, struct.pack("<H", len(apdu_bytes)) + apdu_bytes),
+            (0x10, struct.pack("<B", self.active_channel)),
+        ]
+        rc, err, res = self.client.rpc(0x003B, tlvs)
+        if rc != 0 or 0x10 not in res:
+            raise RuntimeError(f"QMI UIM send APDU failed (rc={rc}, err=0x{err:x})")
+        resp_len, = struct.unpack_from("<H", res[0x10], 0)
+        return res[0x10][2 : 2 + resp_len]
+
+
+class EsimManager:
+    """Thread-safe wrapper around lpac v2.3.0 with QMI QRTR stdio APDU bridge."""
+
+    def __init__(self, lpac_bin: str = "/usr/local/bin/lpac", node: int = NODE_MPSS) -> None:
+        self.lpac_bin = lpac_bin
+        self.node = node
+        self._lock = threading.Lock()
+
+    def _run_lpac(self, args: list[str], slot: int = 1, timeout: int = 120) -> dict[str, Any]:
+        if not os.path.isfile(self.lpac_bin):
+            raise RuntimeError(f"lpac binary not found at {self.lpac_bin}")
+        if slot not in (1, 2):
+            raise ValueError("slot must be 1 or 2")
+
+        env = {
+            "LPAC_APDU": "stdio",
+            "LPAC_HTTP": "curl",
+            "PATH": "/usr/local/bin:/usr/bin:/bin",
+        }
+
+        with self._lock:
+            bridge = QmiUimApduBridge(slot=slot, node=self.node)
+            proc = subprocess.Popen(
+                [self.lpac_bin] + args,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+                bufsize=1,
+            )
+            events: list[dict[str, Any]] = []
+            lpa_result: dict[str, Any] | None = None
+            try:
+                assert proc.stdout is not None and proc.stdin is not None
+                for raw_line in proc.stdout:
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        msg = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+
+                    msg_type = msg.get("type")
+                    if msg_type == "apdu":
+                        payload = msg.get("payload") or {}
+                        fn = payload.get("func")
+                        param = payload.get("param")
+                        try:
+                            if fn in ("connect", "disconnect"):
+                                reply = {"type": "apdu", "payload": {"ecode": 0}}
+                            elif fn == "logic_channel_open":
+                                ch = bridge.open_channel(bytes.fromhex(param) if param else b"")
+                                reply = {"type": "apdu", "payload": {"ecode": ch}}
+                            elif fn == "logic_channel_close":
+                                ch = bytes.fromhex(param)[0] if param else bridge.active_channel
+                                bridge.close_channel(ch)
+                                reply = {"type": "apdu", "payload": {"ecode": 0}}
+                            elif fn == "transmit":
+                                rx = bridge.send_apdu(bytes.fromhex(param))
+                                reply = {
+                                    "type": "apdu",
+                                    "payload": {"ecode": 0, "data": rx.hex().upper()},
+                                }
+                            else:
+                                reply = {"type": "apdu", "payload": {"ecode": -1}}
+                        except Exception:
+                            reply = {"type": "apdu", "payload": {"ecode": -1}}
+                        try:
+                            proc.stdin.write(json.dumps(reply) + "\n")
+                            proc.stdin.flush()
+                        except BrokenPipeError:
+                            pass
+                    elif msg_type == "progress":
+                        events.append(msg.get("payload") or {})
+                    elif msg_type == "lpa":
+                        lpa_result = msg.get("payload") or {}
+
+                stderr_text = proc.stderr.read().strip() if proc.stderr else ""
+                proc.wait(timeout=timeout)
+            finally:
+                bridge.close()
+
+            if lpa_result is None:
+                raise RuntimeError(stderr_text or f"lpac exited with code {proc.returncode}")
+            if lpa_result.get("code", 0) != 0:
+                detail = lpa_result.get("data") or lpa_result.get("message") or stderr_text
+                raise RuntimeError(f"eSIM operation failed: {detail}")
+            return {
+                "ok": True,
+                "data": lpa_result.get("data"),
+                "message": lpa_result.get("message", "success"),
+                "progress": events,
+            }
+
+    def chip_info(self, slot: int = 1) -> dict[str, Any]:
+        res = self._run_lpac(["chip", "info"], slot=slot, timeout=20)
+        raw = res.get("data") or {}
+        info2 = raw.get("EUICCInfo2") or {}
+        ext_res = info2.get("extCardResource") or {}
+        cfg_addr = raw.get("EuiccConfiguredAddresses") or {}
+        return {
+            "slot": slot,
+            "eid": raw.get("eidValue", ""),
+            "default_smdp": cfg_addr.get("defaultDpAddress") or "",
+            "root_smds": cfg_addr.get("rootDsAddress") or "",
+            "free_nvm_bytes": ext_res.get("freeNonVolatileMemory"),
+            "free_ram_bytes": ext_res.get("freeVolatileMemory"),
+            "installed_apps": ext_res.get("installedApplication"),
+            "sas_accreditation": info2.get("sasAcreditationNumber", ""),
+            "profile_version": info2.get("profileVersion", ""),
+            "svn": info2.get("svn", ""),
+            "raw": raw,
+        }
+
+    def list_profiles(self, slot: int = 1) -> list[dict[str, Any]]:
+        res = self._run_lpac(["profile", "list"], slot=slot, timeout=20)
+        return res.get("data") or []
+
+    def download_profile(
+        self,
+        activation_code: str,
+        slot: int = 1,
+        confirmation_code: str = "",
+        imei: str = "",
+    ) -> dict[str, Any]:
+        code = activation_code.strip()
+        if not code:
+            raise ValueError("Activation code is required")
+        args = ["profile", "download", "-a", code]
+        if confirmation_code.strip():
+            args.extend(["-c", confirmation_code.strip()])
+        if imei.strip():
+            args.extend(["-i", imei.strip()])
+        return self._run_lpac(args, slot=slot, timeout=180)
+
+    def enable_profile(self, iccid: str, slot: int = 1, refresh: bool = True) -> dict[str, Any]:
+        args = ["profile", "enable", iccid.strip()]
+        if not refresh:
+            args.append("--no-refresh")
+        return self._run_lpac(args, slot=slot, timeout=30)
+
+    def disable_profile(self, iccid: str, slot: int = 1, refresh: bool = True) -> dict[str, Any]:
+        args = ["profile", "disable", iccid.strip()]
+        if not refresh:
+            args.append("--no-refresh")
+        return self._run_lpac(args, slot=slot, timeout=30)
+
+    def delete_profile(self, iccid: str, slot: int = 1) -> dict[str, Any]:
+        return self._run_lpac(["profile", "delete", iccid.strip()], slot=slot, timeout=30)
+
+    def set_nickname(self, iccid: str, nickname: str, slot: int = 1) -> dict[str, Any]:
+        return self._run_lpac(
+            ["profile", "nickname", iccid.strip(), nickname.strip()], slot=slot, timeout=20
+        )
+
+    def list_notifications(self, slot: int = 1) -> list[dict[str, Any]]:
+        res = self._run_lpac(["notification", "list"], slot=slot, timeout=20)
+        return res.get("data") or []
+
+    def process_notifications(
+        self, slot: int = 1, seq_number: int | None = None, remove: bool = True
+    ) -> dict[str, Any]:
+        args = ["notification", "process"]
+        if seq_number is not None:
+            args.append(str(seq_number))
+        else:
+            args.append("-a")
+        if remove:
+            args.append("-r")
+        return self._run_lpac(args, slot=slot, timeout=60)
+
+    def remove_notification(self, seq_number: int, slot: int = 1) -> dict[str, Any]:
+        return self._run_lpac(["notification", "remove", str(seq_number)], slot=slot, timeout=20)

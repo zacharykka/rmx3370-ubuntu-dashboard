@@ -1,0 +1,126 @@
+"""Session cookie, Bearer token authentication, and per-IP login rate limiting."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import threading
+import time
+from collections import defaultdict, deque
+from typing import Any
+
+from fastapi import HTTPException, Request, status
+
+from .config import DashboardConfig, verify_password
+
+SESSION_COOKIE = "rmx3370_session"
+SESSION_TTL_SECONDS = 7 * 24 * 3600
+
+
+class LoginRateLimiter:
+    """Sliding-window per-IP login failure rate limiter."""
+
+    def __init__(self, max_attempts: int = 5, window_seconds: int = 300) -> None:
+        self.max_attempts = max_attempts
+        self.window_seconds = window_seconds
+        self._lock = threading.Lock()
+        self._failures: dict[str, deque[float]] = defaultdict(deque)
+
+    def _prune(self, ip: str, now: float) -> deque[float]:
+        q = self._failures[ip]
+        cutoff = now - self.window_seconds
+        while q and q[0] < cutoff:
+            q.popleft()
+        return q
+
+    def check(self, ip: str) -> tuple[bool, int]:
+        """Return (allowed, retry_after_seconds)."""
+        now = time.monotonic()
+        with self._lock:
+            q = self._prune(ip, now)
+            if len(q) >= self.max_attempts:
+                retry_after = max(1, int(self.window_seconds - (now - q[0])))
+                return False, retry_after
+            return True, 0
+
+    def record_failure(self, ip: str) -> tuple[int, int]:
+        """Record a failed login attempt. Returns (remaining_attempts, retry_after_seconds)."""
+        now = time.monotonic()
+        with self._lock:
+            q = self._prune(ip, now)
+            q.append(now)
+            remaining = max(0, self.max_attempts - len(q))
+            retry_after = (
+                max(1, int(self.window_seconds - (now - q[0]))) if remaining == 0 else 0
+            )
+            return remaining, retry_after
+
+    def reset(self, ip: str) -> None:
+        with self._lock:
+            self._failures.pop(ip, None)
+
+
+def get_client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    if forwarded:
+        return forwarded
+    return request.client.host if request.client else "unknown"
+
+
+def create_session_token(config: DashboardConfig, ttl: int = SESSION_TTL_SECONDS) -> str:
+    payload = {"exp": int(time.time()) + ttl, "sub": "admin"}
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    b64 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    sig = hmac.new(
+        config.get("secret_key", "").encode("utf-8"),
+        b64.encode("ascii"),
+        hashlib.sha256,
+    ).hexdigest()
+    return f"{b64}.{sig}"
+
+
+def verify_session_token(config: DashboardConfig, token: str) -> bool:
+    if not token or "." not in token:
+        return False
+    b64, sig = token.split(".", 1)
+    expected = hmac.new(
+        config.get("secret_key", "").encode("utf-8"),
+        b64.encode("ascii"),
+        hashlib.sha256,
+    ).hexdigest()
+    if not hmac.compare_digest(sig, expected):
+        return False
+    try:
+        padded = b64 + "=" * (-len(b64) % 4)
+        payload: dict[str, Any] = json.loads(base64.urlsafe_b64decode(padded))
+        return int(payload.get("exp", 0)) > int(time.time())
+    except Exception:
+        return False
+
+
+def authenticate_password(config: DashboardConfig, password: str) -> bool:
+    return verify_password(password, config.get("password_hash", ""))
+
+
+def extract_token(request: Request) -> str | None:
+    auth_header = request.headers.get("authorization", "")
+    if auth_header.lower().startswith("bearer "):
+        return auth_header[7:].strip()
+    cookie_token = request.cookies.get(SESSION_COOKIE)
+    if cookie_token:
+        return cookie_token
+    query_token = request.query_params.get("token")
+    if query_token:
+        return query_token
+    return None
+
+
+def require_auth(request: Request, config: DashboardConfig) -> None:
+    token = extract_token(request)
+    if not token or not verify_session_token(config, token):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required",
+        )

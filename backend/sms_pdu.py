@@ -1,0 +1,310 @@
+"""3GPP TS 23.040 SMS PDU encoder and decoder (GSM-7, UCS-2/UTF-16BE, multipart UDH)."""
+
+from __future__ import annotations
+
+import random
+from dataclasses import dataclass
+from typing import Any
+
+# Standard GSM 03.38 7-bit default alphabet
+GSM7_BASIC = (
+    "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞ\x1bÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?"
+    "¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà"
+)
+
+GSM7_EXT = {
+    0x0A: "\f",
+    0x14: "^",
+    0x28: "{",
+    0x29: "}",
+    0x2F: "\\",
+    0x3C: "[",
+    0x3D: "~",
+    0x3E: "]",
+    0x40: "|",
+    0x65: "€",
+}
+
+GSM7_ENCODE_BASIC = {ch: idx for idx, ch in enumerate(GSM7_BASIC) if ch != "\x1b"}
+GSM7_ENCODE_EXT = {ch: code for code, ch in GSM7_EXT.items()}
+
+
+@dataclass
+class DecodedSMS:
+    sender: str
+    text: str
+    timestamp: str
+    concat_ref: int | None = None
+    concat_total: int = 1
+    concat_seq: int = 1
+
+
+def _decode_semi_octets(raw: bytes, digits_count: int | None = None) -> str:
+    out = []
+    for byte in raw:
+        lo = byte & 0x0F
+        hi = (byte >> 4) & 0x0F
+        if lo <= 9:
+            out.append(str(lo))
+        elif lo == 0x0A:
+            out.append("*")
+        elif lo == 0x0B:
+            out.append("#")
+        if hi <= 9:
+            out.append(str(hi))
+        elif hi == 0x0A:
+            out.append("*")
+        elif hi == 0x0B:
+            out.append("#")
+    text = "".join(out)
+    return text[:digits_count] if digits_count is not None else text
+
+
+def _encode_semi_octets(digits: str) -> bytes:
+    cleaned = "".join(ch for ch in digits if ch.isdigit() or ch in "*#")
+    if len(cleaned) % 2 == 1:
+        cleaned += "F"
+    out = bytearray()
+    nibble_map = {"*": 0xA, "#": 0xB, "F": 0xF}
+    for i in range(0, len(cleaned), 2):
+        lo = nibble_map[cleaned[i]] if cleaned[i] in nibble_map else int(cleaned[i])
+        hi = nibble_map[cleaned[i + 1]] if cleaned[i + 1] in nibble_map else int(cleaned[i + 1])
+        out.append((hi << 4) | lo)
+    return bytes(out)
+
+
+def _unpack_gsm7(data: bytes, septet_count: int, skip_bits: int = 0) -> str:
+    septets: list[int] = []
+    bit_pos = skip_bits
+    total_bits = len(data) * 8
+    while len(septets) < septet_count and bit_pos + 7 <= total_bits:
+        val = 0
+        for b in range(7):
+            byte_idx = (bit_pos + b) // 8
+            bit_idx = (bit_pos + b) % 8
+            if data[byte_idx] & (1 << bit_idx):
+                val |= 1 << b
+        septets.append(val)
+        bit_pos += 7
+
+    chars: list[str] = []
+    escaped = False
+    for code in septets:
+        if escaped:
+            chars.append(GSM7_EXT.get(code, " "))
+            escaped = False
+        elif code == 0x1B:
+            escaped = True
+        elif code < len(GSM7_BASIC):
+            chars.append(GSM7_BASIC[code])
+    return "".join(chars)
+
+
+def _pack_gsm7(septets: list[int], pad_bits: int = 0) -> bytes:
+    total_bits = pad_bits + len(septets) * 7
+    out = bytearray((total_bits + 7) // 8)
+    bit_pos = pad_bits
+    for code in septets:
+        for b in range(7):
+            if code & (1 << b):
+                out[bit_pos // 8] |= 1 << (bit_pos % 8)
+            bit_pos += 1
+    return bytes(out)
+
+
+def _decode_scts(raw: bytes) -> str:
+    if len(raw) < 7:
+        return ""
+    parts = [((b & 0x0F) * 10 + ((b >> 4) & 0x0F)) for b in raw[:6]]
+    year, month, day, hour, minute, second = parts
+    tz_byte = raw[6]
+    sign = "-" if (tz_byte & 0x08) else "+"
+    tz_q = ((tz_byte & 0x07) * 10) + ((tz_byte >> 4) & 0x0F)
+    tz_h, tz_m = divmod(tz_q * 15, 60)
+    return f"20{year:02d}-{month:02d}-{day:02d}T{hour:02d}:{minute:02d}:{second:02d}{sign}{tz_h:02d}:{tz_m:02d}"
+
+
+def decode_sms_deliver_pdu(pdu: bytes) -> DecodedSMS:
+    """Decode a 3GPP SMS-DELIVER PDU (with leading SMSC length byte)."""
+    if len(pdu) < 8:
+        raise ValueError("PDU too short")
+    idx = 0
+    smsc_len = pdu[idx]
+    idx += 1 + smsc_len
+    if idx >= len(pdu):
+        raise ValueError("Invalid SMSC length in PDU")
+
+    first_octet = pdu[idx]
+    idx += 1
+    has_udhi = bool(first_octet & 0x40)
+
+    # Originating address
+    oa_len = pdu[idx]
+    oa_toa = pdu[idx + 1]
+    idx += 2
+    oa_bytes_len = (oa_len + 1) // 2
+    oa_raw = pdu[idx : idx + oa_bytes_len]
+    idx += oa_bytes_len
+
+    ton = (oa_toa >> 4) & 0x07
+    if ton == 5:  # Alphanumeric sender ID (GSM-7 packed)
+        sender = _unpack_gsm7(oa_raw, (oa_len * 4) // 7).strip()
+    else:
+        digits = _decode_semi_octets(oa_raw, oa_len)
+        sender = f"+{digits}" if ton == 1 and digits else digits
+
+    _pid = pdu[idx]
+    dcs = pdu[idx + 1]
+    idx += 2
+    timestamp = _decode_scts(pdu[idx : idx + 7])
+    idx += 7
+    udl = pdu[idx]
+    idx += 1
+    ud = pdu[idx:]
+
+    concat_ref: int | None = None
+    concat_total = 1
+    concat_seq = 1
+    udh_bytes = 0
+
+    if has_udhi and len(ud) >= 1:
+        udhl = ud[0]
+        udh_bytes = 1 + udhl
+        pos = 1
+        while pos + 2 <= min(udh_bytes, len(ud)):
+            iei = ud[pos]
+            iedl = ud[pos + 1]
+            ied = ud[pos + 2 : pos + 2 + iedl]
+            if iei == 0x00 and len(ied) >= 3:
+                concat_ref, concat_total, concat_seq = ied[0], ied[1], ied[2]
+            elif iei == 0x08 and len(ied) >= 4:
+                concat_ref = (ied[0] << 8) | ied[1]
+                concat_total, concat_seq = ied[2], ied[3]
+            pos += 2 + iedl
+
+    # Determine coding from DCS
+    coding = (dcs >> 2) & 0x03 if (dcs & 0xC0) == 0 else (1 if (dcs & 0x04) else 0)
+    if coding == 2:  # UCS-2 (UTF-16BE)
+        payload = ud[udh_bytes:]
+        text = payload.decode("utf-16-be", errors="replace")
+    elif coding == 1:  # 8-bit binary / UTF-8 fallback
+        payload = ud[udh_bytes:]
+        text = payload.decode("utf-8", errors="replace")
+    else:  # GSM 7-bit
+        if udh_bytes > 0:
+            header_septets = (udh_bytes * 8 + 6) // 7
+            fill_bits = (header_septets * 7) - (udh_bytes * 8)
+            msg_septets = max(0, udl - header_septets)
+            text = _unpack_gsm7(ud[udh_bytes:], msg_septets, skip_bits=fill_bits)
+        else:
+            text = _unpack_gsm7(ud, udl, skip_bits=0)
+
+    return DecodedSMS(
+        sender=sender or "Unknown",
+        text=text,
+        timestamp=timestamp,
+        concat_ref=concat_ref,
+        concat_total=concat_total,
+        concat_seq=concat_seq,
+    )
+
+
+def _to_gsm7_septets(text: str) -> list[int] | None:
+    septets: list[int] = []
+    for ch in text:
+        if ch in GSM7_ENCODE_BASIC:
+            septets.append(GSM7_ENCODE_BASIC[ch])
+        elif ch in GSM7_ENCODE_EXT:
+            septets.append(0x1B)
+            septets.append(GSM7_ENCODE_EXT[ch])
+        else:
+            return None
+    return septets
+
+
+def encode_sms_submit_pdus(destination: str, text: str) -> list[bytes]:
+    """Encode a 3GPP SMS-SUBMIT PDU list (supports GSM-7 and UCS-2 + multipart UDH)."""
+    dest = destination.strip().replace(" ", "").replace("-", "")
+    is_intl = dest.startswith("+")
+    digits = dest[1:] if is_intl else dest
+    if not digits or not all(ch.isdigit() or ch in "*#" for ch in digits):
+        raise ValueError(f"Invalid destination phone number: {destination!r}")
+
+    toa = 0x91 if is_intl else 0x81
+    da_bytes = _encode_semi_octets(digits)
+    da_hdr = bytes([len(digits), toa]) + da_bytes
+
+    gsm7 = _to_gsm7_septets(text)
+    pdus: list[bytes] = []
+    ref = random.randint(1, 255)
+
+    if gsm7 is not None:
+        dcs = 0x00
+        if len(gsm7) <= 160:
+            ud = _pack_gsm7(gsm7)
+            pdu = bytes([0x00, 0x11, 0x00]) + da_hdr + bytes([0x00, dcs, 0xAA, len(gsm7)]) + ud
+            pdus.append(pdu)
+        else:
+            # Multipart GSM-7: 6-byte UDH takes 7 septets -> max 153 septets/part
+            chunks = [gsm7[i : i + 153] for i in range(0, len(gsm7), 153)]
+            total = len(chunks)
+            for seq, chunk in enumerate(chunks, start=1):
+                udh = bytes([0x05, 0x00, 0x03, ref, total, seq])
+                udl = 7 + len(chunk)
+                ud = udh + _pack_gsm7(chunk, pad_bits=1)
+                pdu = bytes([0x00, 0x51, 0x00]) + da_hdr + bytes([0x00, dcs, 0xAA, udl]) + ud
+                pdus.append(pdu)
+    else:
+        dcs = 0x08  # UCS-2 (UTF-16BE)
+        raw_u16 = text.encode("utf-16-be")
+        if len(raw_u16) <= 140:
+            pdu = bytes([0x00, 0x11, 0x00]) + da_hdr + bytes([0x00, dcs, 0xAA, len(raw_u16)]) + raw_u16
+            pdus.append(pdu)
+        else:
+            # Multipart UCS-2: 6-byte UDH -> max 134 bytes (67 code units) per part
+            chunks = [raw_u16[i : i + 134] for i in range(0, len(raw_u16), 134)]
+            total = len(chunks)
+            for seq, chunk in enumerate(chunks, start=1):
+                udh = bytes([0x05, 0x00, 0x03, ref, total, seq])
+                ud = udh + chunk
+                pdu = bytes([0x00, 0x51, 0x00]) + da_hdr + bytes([0x00, dcs, 0xAA, len(ud)]) + ud
+                pdus.append(pdu)
+
+    return pdus
+
+
+class MultipartAssembler:
+    """Reassembles concatenated multipart SMS PDUs before emitting complete messages."""
+
+    def __init__(self, ttl_seconds: float = 90.0) -> None:
+        self._ttl = ttl_seconds
+        self._buckets: dict[tuple[int, str, int, int], dict[str, Any]] = {}
+
+    def feed(self, slot: int, msg: DecodedSMS, now: float) -> DecodedSMS | None:
+        if msg.concat_total <= 1 or msg.concat_ref is None:
+            return msg
+        key = (slot, msg.sender, msg.concat_ref, msg.concat_total)
+        bucket = self._buckets.setdefault(
+            key, {"parts": {}, "timestamp": msg.timestamp, "created": now}
+        )
+        bucket["parts"][msg.concat_seq] = msg.text
+        if len(bucket["parts"]) >= msg.concat_total:
+            combined = "".join(
+                bucket["parts"].get(i, "") for i in range(1, msg.concat_total + 1)
+            )
+            ts = bucket["timestamp"]
+            self._buckets.pop(key, None)
+            return DecodedSMS(sender=msg.sender, text=combined, timestamp=ts)
+        return None
+
+    def flush_expired(self, now: float) -> list[tuple[int, DecodedSMS]]:
+        ready: list[tuple[int, DecodedSMS]] = []
+        expired_keys = [
+            key for key, b in self._buckets.items() if now - b["created"] >= self._ttl
+        ]
+        for key in expired_keys:
+            b = self._buckets.pop(key)
+            slot, sender, _, total = key
+            combined = "".join(b["parts"].get(i, "") for i in range(1, total + 1))
+            ready.append((slot, DecodedSMS(sender=sender, text=combined, timestamp=b["timestamp"])))
+        return ready
