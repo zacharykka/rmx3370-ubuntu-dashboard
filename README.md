@@ -2,6 +2,12 @@
 
 Web management dashboard for **realme GT Neo 2 (`RMX3370` / `bitra`)** running mainline Linux (`7.4.0-rc3-bitra14+`) and Ubuntu 24.04 LTS ARM64.
 
+## Demo
+
+![RMX3370 Ubuntu Dashboard Demo](docs/demo.gif)
+
+> [Watch / Download Full 60fps HD Demo Video (MP4)](https://github.com/zacharykka/rmx3370-ubuntu-dashboard/raw/main/docs/demo.mp4)
+
 ## Features
 
 - **Real-Time Device Telemetry (SSE)**
