@@ -29,6 +29,15 @@ const CHANNEL_LABELS: Record<string, string> = {
   smtp: "SMTP 邮件",
 };
 
+function formatSmsTime(raw: string): string {
+  if (!raw) return "";
+  const normalized = raw.replace(/([+-]\d{2})(\d{2})$/, "$1:$2");
+  const d = new Date(normalized);
+  if (Number.isNaN(d.getTime())) return raw;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 export const SmsTab: React.FC<Props> = ({ onConfirm, onToast }) => {
   const [subTab, setSubTab] = React.useState<"messages" | "forward">("messages");
   const [messages, setMessages] = React.useState<SmsMessage[]>([]);
@@ -357,7 +366,7 @@ export const SmsTab: React.FC<Props> = ({ onConfirm, onToast }) => {
                         </span>
                       </div>
                       <div className="flex items-center gap-2 text-slate-400 dark:text-slate-500">
-                        <span className="font-mono text-[11px]">{m.sms_timestamp}</span>
+                        <span className="font-mono text-[11px]">{formatSmsTime(m.sms_timestamp)}</span>
                         <button
                           onClick={() => handleDeleteSms(m)}
                           className="rounded p-1 hover:bg-slate-200 hover:text-rose-600 dark:hover:bg-slate-800 dark:hover:text-rose-400"

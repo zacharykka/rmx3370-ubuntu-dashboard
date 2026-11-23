@@ -49,7 +49,8 @@ class SmsForwarder:
     def format_summary(self, sms: dict[str, Any]) -> tuple[str, str]:
         slot = sms.get("slot") or 1
         sender = sms.get("number") or "Unknown"
-        ts = sms.get("sms_timestamp") or ""
+        raw_ts = sms.get("sms_timestamp") or ""
+        ts = raw_ts.replace("T", " ") if "T" in raw_ts else raw_ts
         text = sms.get("text") or ""
         title = f"[SIM {slot}] SMS from {sender}"
         body = f"From: {sender}\nSIM: Slot {slot}\nTime: {ts}\n\n{text}"

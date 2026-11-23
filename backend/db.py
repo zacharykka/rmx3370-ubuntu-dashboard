@@ -6,8 +6,23 @@ import json
 import sqlite3
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+
+def to_local_iso(ts: str) -> str:
+    """Convert any ISO-8601 timestamp string into the phone's local system timezone."""
+    raw = (ts or "").strip()
+    if not raw:
+        return datetime.now().astimezone().isoformat(timespec="seconds")
+    try:
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is not None:
+            return dt.astimezone().isoformat(timespec="seconds")
+        return dt.replace(tzinfo=datetime.now().astimezone().tzinfo).isoformat(timespec="seconds")
+    except ValueError:
+        return raw
 
 
 class DashboardDB:
@@ -105,7 +120,7 @@ class DashboardDB:
                     slot,
                     number,
                     text,
-                    sms_timestamp,
+                    to_local_iso(sms_timestamp),
                     state,
                     int(time.time()),
                 ),
@@ -138,7 +153,7 @@ class DashboardDB:
                     slot,
                     number,
                     text,
-                    time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                    datetime.now().astimezone().isoformat(timespec="seconds"),
                     state,
                     now,
                 ),
@@ -174,12 +189,21 @@ class DashboardDB:
             rows = conn.execute(
                 f"SELECT * FROM sms_messages {where} ORDER BY id DESC LIMIT ?", params
             ).fetchall()
-            return [dict(r) for r in rows]
+            out = []
+            for r in rows:
+                item = dict(r)
+                item["sms_timestamp"] = to_local_iso(item.get("sms_timestamp", ""))
+                out.append(item)
+            return out
 
     def get_sms(self, sms_id: int) -> dict[str, Any] | None:
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT * FROM sms_messages WHERE id = ?", (sms_id,)).fetchone()
-            return dict(row) if row else None
+            if not row:
+                return None
+            item = dict(row)
+            item["sms_timestamp"] = to_local_iso(item.get("sms_timestamp", ""))
+            return item
 
     def delete_sms_record(self, sms_id: int) -> dict[str, Any] | None:
         with self._lock, self._connect() as conn:
