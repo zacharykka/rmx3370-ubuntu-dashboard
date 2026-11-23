@@ -265,23 +265,97 @@ def _decode_ef_msisdn_record(raw: bytes) -> str:
     return number
 
 
-def read_slot_msisdn(slot: int, node: int = NODE_MPSS) -> str:
-    """Read EF_MSISDN (0x6F40) from the active SIM/eSIM profile in slot 1 or 2 via QMI UIM."""
+def read_slot_msisdn_ex(slot: int, node: int = NODE_MPSS) -> tuple[bool, str]:
+    """Read EF_MSISDN (0x6F40) from the active SIM/eSIM profile via QMI UIM.
+
+    Returns (session_ready, msisdn). session_ready is True when the USIM/SIM
+    provisioning session answered QMI_UIM_READ_RECORD with rc=0, even if the
+    file record itself is blank (all 0xFF). Falls back to CARD_ON_SLOT_1/2
+    so EF_MSISDN can still be read even while a GW provisioning session is
+    unprovisioned or re-initializing.
+    """
     if slot not in (1, 2):
-        return ""
-    sess_type = 0 if slot == 1 else 2  # 0=PRIMARY_GW_PROVISIONING, 2=SECONDARY_GW_PROVISIONING
+        return False, ""
+    prov_sess = 0 if slot == 1 else 2  # 0=PRIMARY_GW_PROVISIONING, 2=SECONDARY_GW_PROVISIONING
+    card_sess = 6 if slot == 1 else 7  # 6=CARD_ON_SLOT_1, 7=CARD_ON_SLOT_2
     client = QmiServiceSocket(SVC_UIM, node=node, timeout=1.5)
+    session_ready = False
     try:
-        # Try USIM ADF (3F00/7FFF) first; only fall back to legacy GSM (3F00/7F10) if 7FFF fails
+        # 1. Try active GW provisioning session (USIM 3F00/7FFF, then DF_TELECOM 3F00/7F10)
         for path_le in (b"\x00\x3f\xff\x7f", b"\x00\x3f\x10\x7f"):
-            tlv_sess = struct.pack("<BB", sess_type, 0)
+            tlv_sess = struct.pack("<BB", prov_sess, 0)
             tlv_file = struct.pack("<HB", 0x6F40, len(path_le)) + path_le
             tlv_read = struct.pack("<HH", 1, 0)
             rc, _err, res = client.rpc(0x0021, [(0x01, tlv_sess), (0x02, tlv_file), (0x03, tlv_read)])
             if rc == 0 and 0x11 in res and len(res[0x11]) >= 16:
-                return _decode_ef_msisdn_record(res[0x11][2:])
-        return ""
+                session_ready = True
+                number = _decode_ef_msisdn_record(res[0x11][2:])
+                if number:
+                    return True, number
+
+        # 2. Fallback: direct card-level read on DF_TELECOM (works even when GW session is absent)
+        path_telecom = b"\x00\x3f\x10\x7f"
+        tlv_sess = struct.pack("<BB", card_sess, 0)
+        tlv_file = struct.pack("<HB", 0x6F40, len(path_telecom)) + path_telecom
+        tlv_read = struct.pack("<HH", 1, 0)
+        rc, _err, res = client.rpc(0x0021, [(0x01, tlv_sess), (0x02, tlv_file), (0x03, tlv_read)])
+        if rc == 0 and 0x11 in res and len(res[0x11]) >= 16:
+            number = _decode_ef_msisdn_record(res[0x11][2:])
+            if number:
+                return session_ready, number
+
+        return session_ready, ""
     except Exception:
-        return ""
+        return session_ready, ""
+    finally:
+        client.close()
+
+
+def read_slot_msisdn(slot: int, node: int = NODE_MPSS) -> str:
+    """Read EF_MSISDN (0x6F40) from the active SIM/eSIM profile in slot 1 or 2 via QMI UIM."""
+    _, number = read_slot_msisdn_ex(slot, node=node)
+    return number
+
+
+def power_cycle_sim_slot(slot: int, node: int = NODE_MPSS, off_seconds: float = 0.8) -> bool:
+    """Power-cycle a single physical SIM/eUICC slot via QMI UIM (0x0030 POWER_DOWN -> 0x0031 POWER_UP).
+
+    Forces Qualcomm MPSS/MMGSDI to drop cached EF_ICCID/EF_MSISDN and re-initialize the newly
+    enabled eSIM profile without rebooting the modem or disrupting the other SIM slot.
+    """
+    if slot not in (1, 2):
+        return False
+    ensure_mhi0_qrtr(node)
+    slot_tlv = [(0x01, struct.pack("<B", slot))]
+    powered_off = False
+    client = QmiServiceSocket(SVC_UIM, node=node, timeout=8.0)
+    try:
+        rc_off, err_off, _ = client.rpc(0x0030, slot_tlv)
+        if rc_off != 0 and err_off != 0x001A:  # 0x001A = QMI_ERR_NO_EFFECT
+            raise RuntimeError(f"QMI UIM power down failed (rc={rc_off}, err=0x{err_off:x})")
+        powered_off = True
+        time.sleep(max(0.3, off_seconds))
+        rc_on, err_on, _ = client.rpc(0x0031, slot_tlv)
+        if rc_on != 0 and err_on != 0x001A:
+            raise RuntimeError(f"QMI UIM power up failed (rc={rc_on}, err=0x{err_on:x})")
+        return True
+    except Exception:
+        if not powered_off:
+            subprocess.run(
+                ["qmicli", "-d", f"qrtr://{node}", f"--uim-sim-power-off={slot}"],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            time.sleep(max(0.3, off_seconds))
+        on_res = subprocess.run(
+            ["qmicli", "-d", f"qrtr://{node}", f"--uim-sim-power-on={slot}"],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        return on_res.returncode == 0
     finally:
         client.close()

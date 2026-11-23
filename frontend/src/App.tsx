@@ -45,6 +45,7 @@ export default function App() {
   const [loginBusy, setLoginBusy] = React.useState(false);
 
   const [tab, setTab] = React.useState<TabId>("overview");
+  const [simNeedsRefresh, setSimNeedsRefresh] = React.useState(false);
   const [telemetry, setTelemetry] = React.useState<TelemetrySnapshot | null>(null);
   const [streamConnected, setStreamConnected] = React.useState(false);
 
@@ -293,8 +294,21 @@ export default function App() {
         {tab === "overview" && (
           <OverviewTab telemetry={telemetry} onConfirm={openConfirm} onToast={showToast} />
         )}
-        {tab === "sim" && <SimTab onConfirm={openConfirm} onToast={showToast} />}
-        {tab === "esim" && <EsimTab onConfirm={openConfirm} onToast={showToast} />}
+        {tab === "sim" && (
+          <SimTab
+            onConfirm={openConfirm}
+            onToast={showToast}
+            forceRefreshOnMount={simNeedsRefresh}
+            onRefreshed={() => setSimNeedsRefresh(false)}
+          />
+        )}
+        {tab === "esim" && (
+          <EsimTab
+            onConfirm={openConfirm}
+            onToast={showToast}
+            onProfileChanged={() => setSimNeedsRefresh(true)}
+          />
+        )}
         {tab === "sms" && <SmsTab onConfirm={openConfirm} onToast={showToast} />}
         {tab === "hardware" && (
           <HardwareTab telemetry={telemetry} onConfirm={openConfirm} onToast={showToast} />

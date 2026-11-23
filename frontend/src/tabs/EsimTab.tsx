@@ -17,9 +17,10 @@ import { EsimChipInfo, EsimNotification, EsimProfile } from "../types";
 interface Props {
   onConfirm: (state: ConfirmState) => void;
   onToast: (msg: string, type?: "ok" | "err") => void;
+  onProfileChanged?: () => void;
 }
 
-export const EsimTab: React.FC<Props> = ({ onConfirm, onToast }) => {
+export const EsimTab: React.FC<Props> = ({ onConfirm, onToast, onProfileChanged }) => {
   const [slot, setSlot] = React.useState<number>(1);
   const [chip, setChip] = React.useState<EsimChipInfo | null>(null);
   const [profiles, setProfiles] = React.useState<EsimProfile[]>([]);
@@ -129,8 +130,9 @@ export const EsimTab: React.FC<Props> = ({ onConfirm, onToast }) => {
             method: "POST",
             body: JSON.stringify({ slot, iccid: p.iccid, refresh: true }),
           });
+          onProfileChanged?.();
           onToast(isEnabled ? "已停用 Profile" : "已启用 Profile");
-          await load(slot);
+          await load(slot, true);
         } catch (err) {
           onToast((err as Error).message, "err");
         }
@@ -153,8 +155,9 @@ export const EsimTab: React.FC<Props> = ({ onConfirm, onToast }) => {
             method: "POST",
             body: JSON.stringify({ slot, iccid: p.iccid }),
           });
+          onProfileChanged?.();
           onToast("eSIM Profile 已删除，如需通知运营商请处理下方通知队列");
-          await load(slot);
+          await load(slot, true);
         } catch (err) {
           onToast((err as Error).message, "err");
         }

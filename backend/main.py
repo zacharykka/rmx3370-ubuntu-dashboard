@@ -352,8 +352,19 @@ async def api_esim_download(body: EsimDownloadRequest) -> dict[str, Any]:
 @app.post("/api/esim/profiles/enable", dependencies=[Depends(auth_guard)])
 async def api_esim_enable(body: EsimProfileActionRequest) -> dict[str, Any]:
     try:
+        prev_iccid, prev_msisdn = await asyncio.to_thread(modem.get_slot_identity, body.slot)
         res = await asyncio.to_thread(esim.enable_profile, body.iccid, body.slot, body.refresh)
         modem.invalidate_status_cache()
+        if body.refresh:
+            await asyncio.to_thread(
+                modem.refresh_sim_slot_after_profile_change,
+                body.slot,
+                body.iccid,
+                "",
+                prev_iccid,
+                prev_msisdn,
+            )
+            esim.invalidate_cache(body.slot)
         return res
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -362,8 +373,19 @@ async def api_esim_enable(body: EsimProfileActionRequest) -> dict[str, Any]:
 @app.post("/api/esim/profiles/disable", dependencies=[Depends(auth_guard)])
 async def api_esim_disable(body: EsimProfileActionRequest) -> dict[str, Any]:
     try:
+        prev_iccid, prev_msisdn = await asyncio.to_thread(modem.get_slot_identity, body.slot)
         res = await asyncio.to_thread(esim.disable_profile, body.iccid, body.slot, body.refresh)
         modem.invalidate_status_cache()
+        if body.refresh:
+            await asyncio.to_thread(
+                modem.refresh_sim_slot_after_profile_change,
+                body.slot,
+                "",
+                body.iccid,
+                prev_iccid,
+                prev_msisdn,
+            )
+            esim.invalidate_cache(body.slot)
         return res
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

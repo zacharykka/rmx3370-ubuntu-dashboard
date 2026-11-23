@@ -7,9 +7,16 @@ import { SimCellularStatus } from "../types";
 interface Props {
   onConfirm: (state: ConfirmState) => void;
   onToast: (msg: string, type?: "ok" | "err") => void;
+  forceRefreshOnMount?: boolean;
+  onRefreshed?: () => void;
 }
 
-export const SimTab: React.FC<Props> = ({ onConfirm, onToast }) => {
+export const SimTab: React.FC<Props> = ({
+  onConfirm,
+  onToast,
+  forceRefreshOnMount = false,
+  onRefreshed,
+}) => {
   const [status, setStatus] = React.useState<SimCellularStatus | null>(null);
   const [loading, setLoading] = React.useState(false);
   const [wwanForm, setWwanForm] = React.useState({
@@ -21,15 +28,17 @@ export const SimTab: React.FC<Props> = ({ onConfirm, onToast }) => {
   const [actionOut, setActionOut] = React.useState("");
 
   const load = React.useCallback(
-    async (refresh = false) => {
+    async (refresh = false): Promise<SimCellularStatus | null> => {
       setLoading(true);
       try {
         const url = refresh ? "/api/sim/status?refresh=1" : "/api/sim/status";
         const data = await apiRequest<SimCellularStatus>(url);
         setStatus(data);
         setWwanForm(data.wwan.config);
+        return data;
       } catch (err) {
         onToast((err as Error).message, "err");
+        return null;
       } finally {
         setLoading(false);
       }
@@ -37,8 +46,43 @@ export const SimTab: React.FC<Props> = ({ onConfirm, onToast }) => {
     [onToast]
   );
 
+  const initialForceRef = React.useRef(forceRefreshOnMount);
+  const onRefreshedRef = React.useRef(onRefreshed);
+  onRefreshedRef.current = onRefreshed;
+
   React.useEffect(() => {
-    void load(false);
+    let cancelled = false;
+    let retryTimer: number | undefined;
+    const shouldForce = initialForceRef.current;
+
+    void load(shouldForce).then((data) => {
+      if (cancelled) return;
+      if (shouldForce) {
+        onRefreshedRef.current?.();
+        const simSettling = (data?.slots || []).some(
+          (s) =>
+            s.card_status === "present" &&
+            (!s.msisdn ||
+              s.network?.registration === "searching" ||
+              s.network?.registration === "not-registered" ||
+              s.network?.registration === "unknown")
+        );
+        if (simSettling) {
+          retryTimer = window.setTimeout(() => {
+            if (!cancelled) {
+              void load(true);
+            }
+          }, 3000);
+        }
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      if (retryTimer !== undefined) {
+        window.clearTimeout(retryTimer);
+      }
+    };
   }, [load]);
 
   const handleSwitchAtSlot = (slot: number) => {

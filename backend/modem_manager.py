@@ -15,7 +15,14 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .db import DashboardDB
-from .qmi_client import NODE_MPSS, ensure_mhi0_qrtr, query_nas_slot_status, read_slot_msisdn
+from .qmi_client import (
+    NODE_MPSS,
+    ensure_mhi0_qrtr,
+    power_cycle_sim_slot,
+    query_nas_slot_status,
+    read_slot_msisdn,
+    read_slot_msisdn_ex,
+)
 from .sms_pdu import DecodedSMS, MultipartAssembler, decode_sms_deliver_pdu, encode_sms_submit_pdus
 
 logger = logging.getLogger("rmx3370.modem")
@@ -278,6 +285,20 @@ class AtDualSimClient:
             "snr_db": None,
         }
 
+    def query_current_slot_msisdn_unlocked(self) -> str:
+        """Query subscriber number on the already-selected AT SIM slot via AT+CNUM."""
+        out = self._cmd_unlocked("AT+CNUM", timeout=1.5)
+        m = re.search(r'\+CNUM:\s*(?:"[^"]*")?\s*,\s*"([^"]+)"(?:\s*,\s*(\d+))?', out)
+        if not m:
+            return ""
+        number = m.group(1).strip()
+        if not number:
+            return ""
+        num_type = int(m.group(2)) if m.group(2) else 0
+        if num_type == 145 and not number.startswith("+"):
+            return f"+{number}"
+        return number
+
     def list_slot_pdus(self, slot: int) -> tuple[list[tuple[int, int, bytes]], int, int]:
         """Return ([(mem_index, stat, pdu_bytes), ...], used, total) from MT storage on slot."""
         with self._lock:
@@ -391,6 +412,7 @@ class ModemController:
         self._status_cache_lock = threading.Lock()
         self._status_cache: dict[str, Any] | None = None
         self._status_cache_ts: float = 0.0
+        self._status_cache_gen: int = 0
         self._status_cache_ttl: float = 20.0
         self._assembler = MultipartAssembler(ttl_seconds=90.0)
         self._at = AtDualSimClient(AT_DEVICE)
@@ -398,7 +420,9 @@ class ModemController:
 
     def invalidate_status_cache(self) -> None:
         with self._status_cache_lock:
+            self._status_cache = None
             self._status_cache_ts = 0.0
+            self._status_cache_gen += 1
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -487,15 +511,252 @@ class ModemController:
         self.invalidate_status_cache()
         return {"ok": True, "active_at_slot": slot}
 
+    @staticmethod
+    def _normalize_iccid(iccid: str) -> str:
+        return iccid.strip().upper().rstrip("F")
+
+    def _read_slot_entry(self, slot: int) -> dict[str, Any] | None:
+        ensure_mhi0_qrtr(self.node)
+        res = _run(["qmicli", "-d", f"qrtr://{self.node}", "--uim-get-slot-status"], timeout=8.0)
+        if res.returncode != 0:
+            return None
+        for entry in parse_slot_status_output(res.stdout):
+            if entry["slot"] == slot:
+                return entry
+        return None
+
+    def get_slot_identity(self, slot: int) -> tuple[str, str]:
+        """Return current (iccid, msisdn) for a slot, preferring the live cache when fresh."""
+        with self._status_cache_lock:
+            cached = self._status_cache
+        if cached:
+            for entry in cached.get("slots", []):
+                if entry.get("slot") == slot:
+                    return str(entry.get("iccid") or ""), str(entry.get("msisdn") or "")
+
+        entry = self._read_slot_entry(slot)
+        if not entry or entry.get("card_status") != "present":
+            return "", ""
+        logical_slot = entry.get("logical_slot") or slot
+        return str(entry.get("iccid") or ""), read_slot_msisdn(logical_slot, node=self.node)
+
+    @staticmethod
+    def _extract_slot_usim_aid(card_status_text: str, slot: int) -> str:
+        """Extract the first USIM (or SIM) Application ID under `Slot [N]:` from qmicli --uim-get-card-status."""
+        marker = f"Slot [{slot}]:"
+        idx = card_status_text.find(marker)
+        if idx == -1:
+            return ""
+        next_idx = card_status_text.find(f"Slot [{slot + 1}]:", idx)
+        block = card_status_text[idx:next_idx] if next_idx != -1 else card_status_text[idx:]
+
+        fallback_aid = ""
+        current_app_type = ""
+        lines = block.splitlines()
+        for i, line in enumerate(lines):
+            stripped = line.strip()
+            if stripped.startswith("Application type:"):
+                current_app_type = stripped.lower()
+            elif stripped.startswith("Application ID:") and i + 1 < len(lines):
+                aid = lines[i + 1].strip()
+                if aid and ":" in aid:
+                    if "'usim" in current_app_type or "'sim" in current_app_type:
+                        return aid
+                    if not fallback_aid:
+                        fallback_aid = aid
+        return fallback_aid
+
+    def ensure_slot_uim_provisioned(self, slot: int, wait_seconds: float = 4.0) -> bool:
+        """Activate Primary/Secondary GW provisioning session on SDX55M after a SIM/eSIM swap.
+
+        Qualcomm SDX55M does not automatically re-bind Primary/Secondary GW provisioning
+        sessions when an eSIM profile is switched or a slot is power-cycled, leaving the
+        new USIM app in `detected` state (no signal, no SMS, and QMI GW read failures).
+        """
+        if slot not in (1, 2):
+            return False
+        ensure_mhi0_qrtr(self.node)
+        sess_label = "Primary GW:" if slot == 1 else "Secondary GW:"
+        sess_type = "primary-gw-provisioning" if slot == 1 else "secondary-gw-provisioning"
+
+        deadline = time.monotonic() + max(0.5, wait_seconds)
+        while True:
+            res = _run(["qmicli", "-d", f"qrtr://{self.node}", "--uim-get-card-status"], timeout=6.0)
+            if res.returncode == 0:
+                txt = res.stdout
+                session_missing = (
+                    f"{sess_label}   session doesn't exist" in txt
+                    or f"{sess_label} session doesn't exist" in txt
+                )
+                if not session_missing:
+                    return True
+                aid = self._extract_slot_usim_aid(txt, slot)
+                if aid:
+                    logger.info(
+                        "Activating %s on Slot %d (AID %s...)", sess_type, slot, aid[:14]
+                    )
+                    act = _run(
+                        [
+                            "qmicli",
+                            "-d",
+                            f"qrtr://{self.node}",
+                            f"--uim-change-provisioning-session=slot={slot},activate=yes,session-type={sess_type},aid={aid}",
+                        ],
+                        timeout=8.0,
+                    )
+                    if act.returncode == 0:
+                        time.sleep(1.5)
+                        return True
+                    logger.warning(
+                        "Failed to activate %s on Slot %d: %s",
+                        sess_type,
+                        slot,
+                        (act.stdout + " " + act.stderr).strip(),
+                    )
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.5)
+
+    def _slot_change_settled(
+        self,
+        slot: int,
+        expected_iccid: str,
+        disabled_iccid: str,
+        prev_iccid: str,
+        prev_msisdn: str,
+    ) -> tuple[bool, dict[str, Any] | None, str]:
+        entry = self._read_slot_entry(slot)
+        if not entry:
+            return False, None, ""
+        card_present = entry.get("card_status") == "present" and entry.get("slot_status") != "inactive"
+        cur_iccid = self._normalize_iccid(str(entry.get("iccid") or ""))
+        logical_slot = entry.get("logical_slot") or slot
+
+        if expected_iccid:
+            target = self._normalize_iccid(expected_iccid)
+            if not card_present or cur_iccid != target:
+                return False, entry, ""
+            session_ready, cur_msisdn = read_slot_msisdn_ex(logical_slot, node=self.node)
+            if not session_ready:
+                return False, entry, cur_msisdn
+            # If we switched to a different ICCID and the old profile had a number,
+            # ensure Qualcomm MMGSDI is no longer serving the previous profile's cached MSISDN.
+            if prev_msisdn and self._normalize_iccid(prev_iccid) != target and cur_msisdn == prev_msisdn:
+                return False, entry, cur_msisdn
+            return True, entry, cur_msisdn
+
+        if disabled_iccid:
+            disabled = self._normalize_iccid(disabled_iccid)
+            if not card_present:
+                return True, entry, ""
+            if cur_iccid == disabled:
+                return False, entry, ""
+            _session_ready, cur_msisdn = read_slot_msisdn_ex(logical_slot, node=self.node)
+            if prev_msisdn and cur_msisdn == prev_msisdn:
+                return False, entry, cur_msisdn
+            return True, entry, cur_msisdn
+
+        return card_present, entry, ""
+
+    def refresh_sim_slot_after_profile_change(
+        self,
+        slot: int,
+        expected_iccid: str = "",
+        disabled_iccid: str = "",
+        prev_iccid: str = "",
+        prev_msisdn: str = "",
+    ) -> None:
+        """Ensure SDX55M reloads the eUICC profile, activates its GW session, and flushes cached MSISDN.
+
+        1. Waits briefly for proactive eUICC STK REFRESH to update the slot ICCID.
+        2. If the slot ICCID did not change (or GW MSISDN stays stale), power-cycles that
+           single SIM slot via QMI UIM (POWER_DOWN -> POWER_UP).
+        3. For enabled profiles, activates Primary/Secondary GW provisioning session via
+           QMI UIM so the new USIM transitions from `detected` to `ready` and registers.
+        """
+        self.invalidate_status_cache()
+        target = self._normalize_iccid(expected_iccid) if expected_iccid else ""
+        disabled = self._normalize_iccid(disabled_iccid) if disabled_iccid else ""
+
+        # Phase 1: Give proactive eUICC STK REFRESH up to 2.0s to update slot ICCID
+        iccid_updated = False
+        last_entry: dict[str, Any] | None = None
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            last_entry = self._read_slot_entry(slot)
+            if last_entry:
+                present = (
+                    last_entry.get("card_status") == "present"
+                    and last_entry.get("slot_status") != "inactive"
+                )
+                cur_iccid = self._normalize_iccid(str(last_entry.get("iccid") or ""))
+                if target and present and cur_iccid == target:
+                    iccid_updated = True
+                    break
+                if disabled and (not present or cur_iccid != disabled):
+                    iccid_updated = True
+                    break
+            time.sleep(0.4)
+
+        # Phase 2: Power-cycle the SIM slot if proactive refresh did not switch ICCID
+        powered_cycled = False
+        if not iccid_updated:
+            logger.info(
+                "eSIM change on slot %d not yet reflected by modem (iccid=%s); power-cycling slot",
+                slot,
+                (last_entry or {}).get("iccid", ""),
+            )
+            power_cycle_sim_slot(slot, node=self.node, off_seconds=0.8)
+            powered_cycled = True
+
+            wait_iccid_deadline = time.monotonic() + (6.0 if target else 3.0)
+            while time.monotonic() < wait_iccid_deadline:
+                last_entry = self._read_slot_entry(slot)
+                if last_entry:
+                    present = (
+                        last_entry.get("card_status") == "present"
+                        and last_entry.get("slot_status") != "inactive"
+                    )
+                    cur_iccid = self._normalize_iccid(str(last_entry.get("iccid") or ""))
+                    if target and present and cur_iccid == target:
+                        break
+                    if disabled and (not present or cur_iccid != disabled):
+                        break
+                time.sleep(0.4)
+
+        # Phase 3: Activate Primary/Secondary GW provisioning session for the newly enabled USIM
+        if target:
+            self.ensure_slot_uim_provisioned(slot, wait_seconds=4.0)
+            settled, last_entry, last_msisdn = self._slot_change_settled(
+                slot, expected_iccid, disabled_iccid, prev_iccid, prev_msisdn
+            )
+            # If ICCID matched via proactive refresh but MMGSDI still served the old cached MSISDN,
+            # force a clean SIM power cycle + re-provision.
+            if not settled and not powered_cycled:
+                logger.info(
+                    "Slot %d GW session/MSISDN still stale after eSIM switch (msisdn=%s); power-cycling slot",
+                    slot,
+                    last_msisdn,
+                )
+                power_cycle_sim_slot(slot, node=self.node, off_seconds=0.8)
+                self.ensure_slot_uim_provisioned(slot, wait_seconds=6.0)
+
+        self.invalidate_status_cache()
+        try:
+            self.get_sim_and_cellular_status(force_refresh=True)
+        except Exception as exc:
+            logger.debug("Post-eSIM-switch status refresh warning: %s", exc)
+
     def get_sim_and_cellular_status(self, force_refresh: bool = False) -> dict[str, Any]:
         now = time.monotonic()
-        if not force_refresh:
-            with self._status_cache_lock:
-                if (
-                    self._status_cache is not None
-                    and (now - self._status_cache_ts) < self._status_cache_ttl
-                ):
-                    return self._status_cache
+        with self._status_cache_lock:
+            if (
+                not force_refresh
+                and self._status_cache is not None
+                and (now - self._status_cache_ts) < self._status_cache_ttl
+            ):
+                return self._status_cache
+            cache_gen = self._status_cache_gen
 
         ensure_mhi0_qrtr(self.node)
         res = _run(["qmicli", "-d", f"qrtr://{self.node}", "--uim-get-slot-status"], timeout=8.0)
@@ -504,13 +765,21 @@ class ModemController:
         with self._at._lock:
             for slot_info in slots:
                 slot_num = slot_info["slot"]
+                card_active = (
+                    slot_info.get("card_status") == "present"
+                    and slot_info.get("slot_status") != "inactive"
+                )
+                logical_slot = slot_info.get("logical_slot") or slot_num
                 slot_info["msisdn"] = (
-                    read_slot_msisdn(slot_num, node=self.node)
-                    if slot_info.get("card_status") == "present"
-                    else ""
+                    read_slot_msisdn(logical_slot, node=self.node) if card_active else ""
                 )
                 try:
                     net = self._at.query_slot_network(slot_num)
+                    if card_active and not slot_info["msisdn"]:
+                        try:
+                            slot_info["msisdn"] = self._at.query_current_slot_msisdn_unlocked()
+                        except Exception:
+                            pass
                     # Enrich Slot 1 with detailed QMI 5G NR / LTE RSRP+SNR if available
                     if slot_num == 1:
                         qmi_net = query_nas_slot_status(1, node=self.node)
@@ -551,8 +820,9 @@ class ModemController:
             },
         }
         with self._status_cache_lock:
-            self._status_cache = snapshot
-            self._status_cache_ts = time.monotonic()
+            if self._status_cache_gen == cache_gen:
+                self._status_cache = snapshot
+                self._status_cache_ts = time.monotonic()
         return snapshot
 
     # --- Dual-SIM AT+PDU SMS Engine ---
