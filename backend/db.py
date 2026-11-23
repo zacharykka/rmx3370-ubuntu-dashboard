@@ -81,6 +81,11 @@ class DashboardDB:
                     detail TEXT DEFAULT '',
                     created_at INTEGER NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS deleted_sms_keys (
+                    dedup_key TEXT PRIMARY KEY,
+                    deleted_at INTEGER NOT NULL
+                );
                 """
             )
 
@@ -97,8 +102,13 @@ class DashboardDB:
         storage_type: int = -1,
         storage_index: int = -1,
     ) -> tuple[int, bool]:
-        """Insert an incoming SMS if dedup_key is unseen. Returns (id, is_new)."""
+        """Insert an incoming SMS if dedup_key is unseen and not previously deleted. Returns (id, is_new)."""
         with self._lock, self._connect() as conn:
+            deleted = conn.execute(
+                "SELECT 1 FROM deleted_sms_keys WHERE dedup_key = ?", (dedup_key,)
+            ).fetchone()
+            if deleted:
+                return 0, False
             existing = conn.execute(
                 "SELECT id FROM sms_messages WHERE dedup_key = ?", (dedup_key,)
             ).fetchone()
@@ -210,8 +220,22 @@ class DashboardDB:
             row = conn.execute("SELECT * FROM sms_messages WHERE id = ?", (sms_id,)).fetchone()
             if not row:
                 return None
+            record = dict(row)
+            if record.get("direction") == "in" and record.get("dedup_key"):
+                conn.execute(
+                    "INSERT OR REPLACE INTO deleted_sms_keys (dedup_key, deleted_at) VALUES (?, ?)",
+                    (record["dedup_key"], int(time.time())),
+                )
+                conn.execute(
+                    """
+                    DELETE FROM deleted_sms_keys
+                    WHERE dedup_key NOT IN (
+                        SELECT dedup_key FROM deleted_sms_keys ORDER BY deleted_at DESC LIMIT 2000
+                    )
+                    """
+                )
             conn.execute("DELETE FROM sms_messages WHERE id = ?", (sms_id,))
-            return dict(row)
+            return record
 
     def get_unforwarded_incoming(self) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:

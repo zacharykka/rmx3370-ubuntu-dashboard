@@ -661,16 +661,22 @@ class ModemController:
         return {"ok": True, "id": sms_id, "slot": slot, "parts": len(pdus), "via": "at-pdu"}
 
     def delete_sms(self, sms_id: int) -> bool:
-        record = self.db.delete_sms_record(sms_id)
-        if not record:
-            return False
-        if record.get("storage_index", -1) >= 0:
-            slot = int(record.get("slot") or 1)
-            try:
-                self._at.delete_slot_sms(slot, int(record["storage_index"]))
-            except Exception as exc:
-                logger.debug("Modem SMS delete failed (slot=%d idx=%s): %s", slot, record["storage_index"], exc)
-        return True
+        with self._sync_lock:
+            record = self.db.delete_sms_record(sms_id)
+            if not record:
+                return False
+            if record.get("storage_index", -1) >= 0:
+                slot = int(record.get("slot") or 1)
+                try:
+                    self._at.delete_slot_sms(slot, int(record["storage_index"]))
+                except Exception as exc:
+                    logger.debug(
+                        "Modem SMS delete failed (slot=%d idx=%s): %s",
+                        slot,
+                        record["storage_index"],
+                        exc,
+                    )
+            return True
 
     def _background_loop(self) -> None:
         last_poll = 0.0
