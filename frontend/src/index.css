@@ -33,3 +33,34 @@
     @apply rounded-lg bg-slate-200/80 text-slate-800 hover:bg-slate-300/80 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700;
   }
 }
+
+@keyframes sms-arrive {
+  0% {
+    opacity: 0;
+    transform: translateY(-10px) scale(0.985);
+  }
+  65% {
+    opacity: 1;
+    transform: translateY(1px) scale(1.003);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes sms-glow {
+  0% {
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.45);
+  }
+  60% {
+    box-shadow: 0 0 0 8px rgba(16, 185, 129, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0);
+  }
+}
+
+.sms-card-fresh {
+  animation: sms-arrive 0.42s cubic-bezier(0.22, 1, 0.36, 1), sms-glow 1.2s ease-out 2;
+}

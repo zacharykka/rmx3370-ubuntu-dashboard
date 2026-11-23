@@ -41,9 +41,14 @@ function formatSmsTime(raw: string): string {
 export const SmsTab: React.FC<Props> = ({ onConfirm, onToast }) => {
   const [subTab, setSubTab] = React.useState<"messages" | "forward">("messages");
   const [messages, setMessages] = React.useState<SmsMessage[]>([]);
+  const [freshIds, setFreshIds] = React.useState<number[]>([]);
   const [slotFilter, setSlotFilter] = React.useState<number>(0);
   const [search, setSearch] = React.useState("");
   const [loading, setLoading] = React.useState(false);
+
+  const initializedRef = React.useRef(false);
+  const maxSeenIdRef = React.useRef(0);
+  const freshTimersRef = React.useRef<Record<number, number>>({});
 
   const [sendSlot, setSendSlot] = React.useState<number>(1);
   const [toNumber, setToNumber] = React.useState("");
@@ -61,20 +66,74 @@ export const SmsTab: React.FC<Props> = ({ onConfirm, onToast }) => {
     config: {} as Record<string, string>,
   });
 
-  const loadSms = React.useCallback(async () => {
-    setLoading(true);
-    try {
-      const qs = new URLSearchParams();
-      if (slotFilter in { 1: 1, 2: 1 }) qs.set("slot", String(slotFilter));
-      if (search.trim()) qs.set("search", search.trim());
-      const res = await apiRequest<{ messages: SmsMessage[] }>(`/api/sms?${qs.toString()}`);
-      setMessages(res.messages || []);
-    } catch (err) {
-      onToast((err as Error).message, "err");
-    } finally {
-      setLoading(false);
+  const markFresh = React.useCallback((ids: number[]) => {
+    if (ids.length === 0) return;
+    setFreshIds((prev) => Array.from(new Set([...prev, ...ids])));
+    for (const id of ids) {
+      if (freshTimersRef.current[id]) {
+        window.clearTimeout(freshTimersRef.current[id]);
+      }
+      freshTimersRef.current[id] = window.setTimeout(() => {
+        setFreshIds((prev) => prev.filter((item) => item !== id));
+        delete freshTimersRef.current[id];
+      }, 25000);
     }
-  }, [slotFilter, search, onToast]);
+  }, []);
+
+  const dismissFresh = (id: number) => {
+    if (freshTimersRef.current[id]) {
+      window.clearTimeout(freshTimersRef.current[id]);
+      delete freshTimersRef.current[id];
+    }
+    setFreshIds((prev) => prev.filter((item) => item !== id));
+  };
+
+  React.useEffect(() => {
+    return () => {
+      Object.values(freshTimersRef.current).forEach((t) => window.clearTimeout(t));
+    };
+  }, []);
+
+  const loadSms = React.useCallback(
+    async (opts?: { silent?: boolean }) => {
+      if (!opts?.silent) setLoading(true);
+      try {
+        const qs = new URLSearchParams();
+        if (slotFilter in { 1: 1, 2: 1 }) qs.set("slot", String(slotFilter));
+        if (search.trim()) qs.set("search", search.trim());
+        const res = await apiRequest<{ messages: SmsMessage[] }>(`/api/sms?${qs.toString()}`);
+        const list = res.messages || [];
+
+        const maxId = list.reduce((acc, item) => (item.id > acc ? item.id : acc), 0);
+        if (!initializedRef.current) {
+          maxSeenIdRef.current = maxId;
+          initializedRef.current = true;
+        } else if (maxId > maxSeenIdRef.current) {
+          const prevMax = maxSeenIdRef.current;
+          maxSeenIdRef.current = maxId;
+          const newlyArrived = list.filter((m) => m.direction === "in" && m.id > prevMax);
+          if (newlyArrived.length > 0) {
+            markFresh(newlyArrived.map((m) => m.id));
+            if (opts?.silent) {
+              const latest = newlyArrived[0];
+              onToast(
+                newlyArrived.length === 1
+                  ? `收到 SIM ${latest.slot} 新短信（${latest.number}）`
+                  : `收到 ${newlyArrived.length} 条新短信`
+              );
+            }
+          }
+        }
+
+        setMessages(list);
+      } catch (err) {
+        if (!opts?.silent) onToast((err as Error).message, "err");
+      } finally {
+        if (!opts?.silent) setLoading(false);
+      }
+    },
+    [slotFilter, search, onToast, markFresh]
+  );
 
   const loadForwarding = React.useCallback(async () => {
     try {
@@ -94,14 +153,13 @@ export const SmsTab: React.FC<Props> = ({ onConfirm, onToast }) => {
     void loadForwarding();
   }, [loadSms, loadForwarding]);
 
-  // Auto-refresh SMS inbox every 8s while viewing messages so incoming dual-SIM SMS appear live
+  // Silently poll every 4s while on SMS tab so newly received SMS animate in immediately
   React.useEffect(() => {
-    if (subTab !== "messages") return;
     const timer = window.setInterval(() => {
-      void loadSms();
-    }, 8000);
+      void loadSms({ silent: true });
+    }, 4000);
     return () => window.clearInterval(timer);
-  }, [subTab, loadSms]);
+  }, [loadSms]);
 
   const handleSync = async () => {
     setLoading(true);
@@ -345,41 +403,68 @@ export const SmsTab: React.FC<Props> = ({ onConfirm, onToast }) => {
               </div>
             ) : (
               <div className="space-y-2.5 max-h-[560px] overflow-y-auto pr-1">
-                {messages.map((m) => (
-                  <div key={m.id} className="dash-inset p-3.5 text-xs">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span
-                          className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
-                            m.direction === "in"
-                              ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
-                              : "bg-cyan-500/15 text-cyan-700 dark:text-cyan-300"
-                          }`}
-                        >
-                          {m.direction === "in" ? "收" : "发"}
-                        </span>
-                        <span className="rounded bg-slate-200 px-1.5 py-0.5 font-mono text-[10px] text-slate-700 dark:bg-slate-800 dark:text-slate-300">
-                          SIM {m.slot}
-                        </span>
-                        <span className="font-mono font-medium text-slate-900 dark:text-slate-100">
-                          {m.number}
-                        </span>
+                {messages.map((m) => {
+                  const isFresh = freshIds.includes(m.id);
+                  return (
+                    <div
+                      key={m.id}
+                      onClick={() => isFresh && dismissFresh(m.id)}
+                      className={`p-3.5 text-xs transition-colors duration-500 ${
+                        isFresh
+                          ? "sms-card-fresh cursor-pointer rounded-lg border border-emerald-400/70 border-l-4 border-l-emerald-500 bg-emerald-50/75 dark:border-emerald-500/40 dark:border-l-emerald-400 dark:bg-emerald-950/25"
+                          : "dash-inset"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          {isFresh && (
+                            <span className="relative flex h-2 w-2" title="刚刚收到">
+                              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                              <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-500" />
+                            </span>
+                          )}
+                          <span
+                            className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                              m.direction === "in"
+                                ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                : "bg-cyan-500/15 text-cyan-700 dark:text-cyan-300"
+                            }`}
+                          >
+                            {m.direction === "in" ? "收" : "发"}
+                          </span>
+                          <span className="rounded bg-slate-200 px-1.5 py-0.5 font-mono text-[10px] text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                            SIM {m.slot}
+                          </span>
+                          <span className="font-mono font-medium text-slate-900 dark:text-slate-100">
+                            {m.number}
+                          </span>
+                          {isFresh && (
+                            <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                              刚刚
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 text-slate-400 dark:text-slate-500">
+                          <span className="font-mono text-[11px]">
+                            {formatSmsTime(m.sms_timestamp)}
+                          </span>
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleDeleteSms(m);
+                            }}
+                            className="rounded p-1 hover:bg-slate-200 hover:text-rose-600 dark:hover:bg-slate-800 dark:hover:text-rose-400"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
                       </div>
-                      <div className="flex items-center gap-2 text-slate-400 dark:text-slate-500">
-                        <span className="font-mono text-[11px]">{formatSmsTime(m.sms_timestamp)}</span>
-                        <button
-                          onClick={() => handleDeleteSms(m)}
-                          className="rounded p-1 hover:bg-slate-200 hover:text-rose-600 dark:hover:bg-slate-800 dark:hover:text-rose-400"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
+                      <p className="mt-2 whitespace-pre-wrap text-sm leading-relaxed text-slate-800 dark:text-slate-200">
+                        {m.text}
+                      </p>
                     </div>
-                    <p className="mt-2 whitespace-pre-wrap text-sm leading-relaxed text-slate-800 dark:text-slate-200">
-                      {m.text}
-                    </p>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
