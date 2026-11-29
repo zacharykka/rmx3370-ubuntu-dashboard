@@ -52,3 +52,10 @@ sudo ./install.sh
 
 The service runs via `systemd` (`rmx3370-dashboard.service`) on port **`8088`**.
 On first run, `/etc/rmx3370-dashboard/config.json` is initialized with default password `bitra-admin` (or `DASHBOARD_PASSWORD` env var) — change it immediately in **硬件与系统 → 修改面板登录密码**.
+
+## API Documentation
+
+For scripts, Home Assistant, Shortcuts, automated SMS polling/webhooks, and eSIM profile switching by nickname (with permanent `X-API-Key` support):
+
+- **English**: [docs/API.md](docs/API.md)
+- **中文**: [docs/API.zh-CN.md](docs/API.zh-CN.md)
