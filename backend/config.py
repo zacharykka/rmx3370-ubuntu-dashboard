@@ -77,6 +77,7 @@ class DashboardConfig:
                 "port": int(os.environ.get("DASHBOARD_PORT", "8088")),
                 "secret_key": secrets.token_hex(32),
                 "password_hash": hash_password(initial_pw),
+                "api_key": os.environ.get("DASHBOARD_API_KEY", "").strip(),
                 "sms_poll_seconds": 5,
                 "telemetry_interval_seconds": 2,
                 "lpac_bin": "/usr/local/bin/lpac",
@@ -90,6 +91,7 @@ class DashboardConfig:
             "host": "0.0.0.0",
             "port": 8088,
             "secret_key": secrets.token_hex(32),
+            "api_key": "",
             "sms_poll_seconds": 5,
             "telemetry_interval_seconds": 2,
             "lpac_bin": "/usr/local/bin/lpac",
@@ -116,3 +118,20 @@ class DashboardConfig:
         self.values["password_hash"] = hash_password(new_password)
         self.values["secret_key"] = secrets.token_hex(32)
         self.save()
+
+    def get_api_key(self) -> str:
+        return str(self.values.get("api_key") or "").strip()
+
+    def set_api_key(self, api_key: str) -> str:
+        cleaned = api_key.strip()
+        if cleaned and len(cleaned) < 16:
+            raise ValueError("API Key 长度至少需要 16 位")
+        if len(cleaned) > 128:
+            raise ValueError("API Key 长度不能超过 128 位")
+        self.values["api_key"] = cleaned
+        self.save()
+        return cleaned
+
+    def generate_api_key(self) -> str:
+        key = f"rmx_{secrets.token_urlsafe(32)}"
+        return self.set_api_key(key)

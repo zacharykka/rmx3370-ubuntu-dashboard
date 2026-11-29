@@ -222,6 +222,79 @@ class EsimManager:
         res = self._run_lpac(["profile", "list"], slot=slot, timeout=20)
         return res.get("data") or []
 
+    @staticmethod
+    def _normalize_iccid(iccid: str) -> str:
+        return iccid.strip().upper().rstrip("F")
+
+    @staticmethod
+    def _profile_label(profile: dict[str, Any]) -> str:
+        return (
+            (profile.get("profileNickname") or "").strip()
+            or (profile.get("profileName") or "").strip()
+            or (profile.get("serviceProviderName") or "").strip()
+            or str(profile.get("iccid") or "")
+        )
+
+    def resolve_profile(
+        self,
+        slot: int | None = None,
+        nickname: str = "",
+        iccid: str = "",
+    ) -> tuple[int, dict[str, Any]]:
+        """Find a single eSIM profile by exact ICCID or nickname/provider name (across slot 1/2 if slot is None)."""
+        target_iccid = self._normalize_iccid(iccid)
+        target_name = nickname.strip().lower()
+        if not target_iccid and not target_name:
+            raise ValueError("请提供 nickname 或 iccid")
+
+        slots_to_check = [slot] if slot in (1, 2) else [1, 2]
+        candidates: list[tuple[int, dict[str, Any]]] = []
+        last_err: Exception | None = None
+        for s in slots_to_check:
+            try:
+                for p in self.list_profiles(s):
+                    candidates.append((s, p))
+            except Exception as exc:
+                last_err = exc
+                if slot in (1, 2):
+                    raise
+
+        if not candidates and last_err is not None:
+            raise last_err
+
+        if target_iccid:
+            for s, p in candidates:
+                if self._normalize_iccid(str(p.get("iccid") or "")) == target_iccid:
+                    return s, p
+            raise LookupError(f"未找到 ICCID 为 {iccid.strip()} 的 eSIM Profile")
+
+        # Match priority: 1) exact profileNickname, 2) exact profileName/serviceProviderName, 3) unambiguous substring
+        tier1: list[tuple[int, dict[str, Any]]] = []
+        tier2: list[tuple[int, dict[str, Any]]] = []
+        tier3: list[tuple[int, dict[str, Any]]] = []
+        for s, p in candidates:
+            nick = (p.get("profileNickname") or "").strip().lower()
+            pname = (p.get("profileName") or "").strip().lower()
+            spn = (p.get("serviceProviderName") or "").strip().lower()
+            if nick and nick == target_name:
+                tier1.append((s, p))
+            elif (pname and pname == target_name) or (spn and spn == target_name):
+                tier2.append((s, p))
+            elif target_name in nick or target_name in pname or target_name in spn:
+                tier3.append((s, p))
+
+        for bucket in (tier1, tier2, tier3):
+            if len(bucket) == 1:
+                return bucket[0]
+            if len(bucket) > 1:
+                matched = ", ".join(
+                    f"Slot {s}:{self._profile_label(p)}({p.get('iccid', '')})" for s, p in bucket
+                )
+                raise ValueError(f"名称 '{nickname.strip()}' 匹配到多个 Profile，请指定更精确的名称或卡槽: {matched}")
+
+        available = ", ".join(f"Slot {s}:{self._profile_label(p)}" for s, p in candidates) or "无"
+        raise LookupError(f"未找到名为 '{nickname.strip()}' 的 eSIM Profile（可用: {available}）")
+
     def download_profile(
         self,
         activation_code: str,

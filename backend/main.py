@@ -21,8 +21,7 @@ from .auth import (
     create_session_token,
     get_client_ip,
     require_auth,
-    verify_session_token,
-    extract_token,
+    verify_request_auth,
 )
 from .config import DashboardConfig
 from .db import DashboardDB
@@ -108,6 +107,10 @@ class PasswordChangeRequest(BaseModel):
     new_password: str = Field(min_length=6, max_length=256)
 
 
+class ApiKeyUpdateRequest(BaseModel):
+    api_key: str = Field(default="", max_length=128)
+
+
 class SmsSendRequest(BaseModel):
     number: str = Field(min_length=1, max_length=40)
     text: str = Field(min_length=1, max_length=1000)
@@ -140,6 +143,14 @@ class EsimProfileActionRequest(BaseModel):
     iccid: str = Field(min_length=10, max_length=32)
     nickname: str = Field(default="", max_length=64)
     refresh: bool = True
+
+
+class EsimProfileSwitchRequest(BaseModel):
+    slot: int | None = Field(default=None, ge=1, le=2)
+    nickname: str = Field(default="", max_length=64)
+    iccid: str = Field(default="", max_length=32)
+    refresh: bool = True
+    force: bool = False
 
 
 class EsimNotificationRequest(BaseModel):
@@ -229,8 +240,34 @@ def api_logout(response: Response) -> dict[str, Any]:
 
 @app.get("/api/auth/me")
 def api_auth_me(request: Request) -> dict[str, Any]:
-    token = extract_token(request)
-    return {"authenticated": bool(token and verify_session_token(config, token))}
+    return {"authenticated": verify_request_auth(config, request)}
+
+
+@app.get("/api/auth/api-key", dependencies=[Depends(auth_guard)])
+def api_get_api_key() -> dict[str, Any]:
+    key = config.get_api_key()
+    return {"enabled": bool(key), "api_key": key}
+
+
+@app.post("/api/auth/api-key/generate", dependencies=[Depends(auth_guard)])
+def api_generate_api_key() -> dict[str, Any]:
+    key = config.generate_api_key()
+    return {"ok": True, "enabled": True, "api_key": key}
+
+
+@app.put("/api/auth/api-key", dependencies=[Depends(auth_guard)])
+def api_set_api_key(body: ApiKeyUpdateRequest) -> dict[str, Any]:
+    try:
+        key = config.set_api_key(body.api_key)
+        return {"ok": True, "enabled": bool(key), "api_key": key}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/auth/api-key", dependencies=[Depends(auth_guard)])
+def api_delete_api_key() -> dict[str, Any]:
+    config.set_api_key("")
+    return {"ok": True, "enabled": False, "api_key": ""}
 
 
 @app.post("/api/auth/password", dependencies=[Depends(auth_guard)])
@@ -345,6 +382,60 @@ async def api_esim_download(body: EsimDownloadRequest) -> dict[str, Any]:
         return await asyncio.to_thread(
             esim.download_profile, body.activation_code, body.slot, body.confirmation_code
         )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/esim/profiles/switch", dependencies=[Depends(auth_guard)])
+async def api_esim_switch(body: EsimProfileSwitchRequest) -> dict[str, Any]:
+    """Shortcut endpoint to switch an eSIM profile by nickname (or ICCID), auto-detecting slot if omitted."""
+    try:
+        resolved_slot, profile = await asyncio.to_thread(
+            esim.resolve_profile, body.slot, body.nickname, body.iccid
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    target_iccid = str(profile.get("iccid") or "").strip()
+    already_enabled = profile.get("profileState") == "enabled"
+
+    try:
+        if not already_enabled or body.force:
+            prev_iccid, prev_msisdn = await asyncio.to_thread(
+                modem.get_slot_identity, resolved_slot
+            )
+            await asyncio.to_thread(esim.enable_profile, target_iccid, resolved_slot, body.refresh)
+            modem.invalidate_status_cache()
+            if body.refresh:
+                await asyncio.to_thread(
+                    modem.refresh_sim_slot_after_profile_change,
+                    resolved_slot,
+                    target_iccid,
+                    "",
+                    prev_iccid,
+                    prev_msisdn,
+                )
+                esim.invalidate_cache(resolved_slot)
+
+        sim_status = await asyncio.to_thread(
+            modem.get_sim_and_cellular_status, not already_enabled or body.force
+        )
+        slot_info = next(
+            (s for s in sim_status.get("slots", []) if s.get("slot") == resolved_slot), None
+        )
+        return {
+            "ok": True,
+            "already_enabled": already_enabled and not body.force,
+            "slot": resolved_slot,
+            "iccid": target_iccid,
+            "nickname": profile.get("profileNickname") or "",
+            "profile_name": profile.get("profileName") or "",
+            "service_provider": profile.get("serviceProviderName") or "",
+            "msisdn": (slot_info or {}).get("msisdn", ""),
+            "network": (slot_info or {}).get("network"),
+        }
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

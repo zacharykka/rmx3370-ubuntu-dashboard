@@ -104,22 +104,58 @@ def authenticate_password(config: DashboardConfig, password: str) -> bool:
     return verify_password(password, config.get("password_hash", ""))
 
 
+def verify_api_key(config: DashboardConfig, candidate: str) -> bool:
+    configured = config.get_api_key()
+    if not configured or not candidate:
+        return False
+    return hmac.compare_digest(configured, candidate)
+
+
 def extract_token(request: Request) -> str | None:
+    api_key_header = request.headers.get("x-api-key", "").strip()
+    if api_key_header:
+        return api_key_header
     auth_header = request.headers.get("authorization", "")
     if auth_header.lower().startswith("bearer "):
         return auth_header[7:].strip()
     cookie_token = request.cookies.get(SESSION_COOKIE)
     if cookie_token:
         return cookie_token
+    query_key = request.query_params.get("api_key")
+    if query_key:
+        return query_key
     query_token = request.query_params.get("token")
     if query_token:
         return query_token
     return None
 
 
+def verify_request_auth(config: DashboardConfig, request: Request) -> bool:
+    candidates: list[str] = []
+    api_key_header = request.headers.get("x-api-key", "").strip()
+    if api_key_header:
+        candidates.append(api_key_header)
+    auth_header = request.headers.get("authorization", "")
+    if auth_header.lower().startswith("bearer "):
+        bearer = auth_header[7:].strip()
+        if bearer:
+            candidates.append(bearer)
+    cookie_token = request.cookies.get(SESSION_COOKIE)
+    if cookie_token:
+        candidates.append(cookie_token)
+    for param in ("api_key", "token"):
+        val = (request.query_params.get(param) or "").strip()
+        if val:
+            candidates.append(val)
+
+    for candidate in candidates:
+        if verify_session_token(config, candidate) or verify_api_key(config, candidate):
+            return True
+    return False
+
+
 def require_auth(request: Request, config: DashboardConfig) -> None:
-    token = extract_token(request)
-    if not token or not verify_session_token(config, token):
+    if not verify_request_auth(config, request):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required",
