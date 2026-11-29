@@ -566,6 +566,45 @@ class ModemController:
                         fallback_aid = aid
         return fallback_aid
 
+    def ensure_dms_online(self) -> bool:
+        """Ensure SDX55M DMS operating mode is 'online' (not stuck in shutting-down / low-power).
+
+        After a cold boot or QMI UIM slot power-cycle, SDX55M can enter 'shutting-down' or
+        'low-power', leaving all SIM slots stuck in 'not-registered' until DMS is set online.
+        """
+        ensure_mhi0_qrtr(self.node)
+        chk = _run(["qmicli", "-d", f"qrtr://{self.node}", "--dms-get-operating-mode"], timeout=6.0)
+        if chk.returncode == 0 and "Mode: 'online'" in chk.stdout:
+            return True
+
+        mode_match = re.search(r"Mode:\s*'([^']+)'", chk.stdout or "")
+        cur_mode = mode_match.group(1) if mode_match else "unknown"
+        logger.info("SDX55M DMS mode is '%s'; setting operating mode to online", cur_mode)
+        res = _run(
+            ["qmicli", "-d", f"qrtr://{self.node}", "--dms-set-operating-mode=online"],
+            timeout=8.0,
+        )
+        if res.returncode == 0:
+            return True
+
+        # Fallback: cycle low-power -> online if direct transition failed
+        _run(
+            ["qmicli", "-d", f"qrtr://{self.node}", "--dms-set-operating-mode=low-power"],
+            timeout=6.0,
+        )
+        time.sleep(1.5)
+        res2 = _run(
+            ["qmicli", "-d", f"qrtr://{self.node}", "--dms-set-operating-mode=online"],
+            timeout=8.0,
+        )
+        if res2.returncode != 0:
+            logger.warning(
+                "Failed to set SDX55M DMS online: %s",
+                (res2.stdout + " " + res2.stderr).strip(),
+            )
+            return False
+        return True
+
     def ensure_slot_uim_provisioned(self, slot: int, wait_seconds: float = 4.0) -> bool:
         """Activate Primary/Secondary GW provisioning session on SDX55M after a SIM/eSIM swap.
 
@@ -589,6 +628,7 @@ class ModemController:
                     or f"{sess_label} session doesn't exist" in txt
                 )
                 if not session_missing:
+                    self.ensure_dms_online()
                     return True
                 aid = self._extract_slot_usim_aid(txt, slot)
                 if aid:
@@ -606,6 +646,7 @@ class ModemController:
                     )
                     if act.returncode == 0:
                         time.sleep(1.5)
+                        self.ensure_dms_online()
                         return True
                     logger.warning(
                         "Failed to activate %s on Slot %d: %s",
@@ -741,6 +782,7 @@ class ModemController:
                 power_cycle_sim_slot(slot, node=self.node, off_seconds=0.8)
                 self.ensure_slot_uim_provisioned(slot, wait_seconds=6.0)
 
+        self.ensure_dms_online()
         self.invalidate_status_cache()
         try:
             self.get_sim_and_cellular_status(force_refresh=True)
@@ -808,6 +850,18 @@ class ModemController:
             parts = ip_res.stdout.split()
             if len(parts) >= 3:
                 rmnet_ip = parts[2].split("/")[0]
+
+        if force_refresh:
+            active_slots = [
+                s
+                for s in slots
+                if s.get("card_status") == "present" and s.get("slot_status") != "inactive"
+            ]
+            if active_slots and all(
+                (s.get("network") or {}).get("registration") == "not-registered"
+                for s in active_slots
+            ):
+                self.ensure_dms_online()
 
         snapshot = {
             "slots": slots,
@@ -951,6 +1005,10 @@ class ModemController:
     def _background_loop(self) -> None:
         last_poll = 0.0
         last_status_warm = 0.0
+        try:
+            self.ensure_dms_online()
+        except Exception as exc:
+            logger.debug("Initial DMS online check error: %s", exc)
         while not self._stop_event.is_set():
             now = time.monotonic()
             if now - last_poll >= self.poll_seconds:

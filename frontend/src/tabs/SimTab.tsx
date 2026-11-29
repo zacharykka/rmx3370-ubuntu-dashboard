@@ -55,25 +55,29 @@ export const SimTab: React.FC<Props> = ({
     let retryTimer: number | undefined;
     const shouldForce = initialForceRef.current;
 
+    const scheduleFollowUp = (data: SimCellularStatus | null, remaining: number) => {
+      if (cancelled || remaining <= 0) return;
+      const simSettling = (data?.slots || []).some(
+        (s) =>
+          s.card_status === "present" &&
+          (!s.msisdn ||
+            s.network?.registration === "searching" ||
+            s.network?.registration === "not-registered" ||
+            s.network?.registration === "unknown")
+      );
+      if (simSettling) {
+        retryTimer = window.setTimeout(() => {
+          if (cancelled) return;
+          void load(true).then((next) => scheduleFollowUp(next, remaining - 1));
+        }, 4000);
+      }
+    };
+
     void load(shouldForce).then((data) => {
       if (cancelled) return;
       if (shouldForce) {
         onRefreshedRef.current?.();
-        const simSettling = (data?.slots || []).some(
-          (s) =>
-            s.card_status === "present" &&
-            (!s.msisdn ||
-              s.network?.registration === "searching" ||
-              s.network?.registration === "not-registered" ||
-              s.network?.registration === "unknown")
-        );
-        if (simSettling) {
-          retryTimer = window.setTimeout(() => {
-            if (!cancelled) {
-              void load(true);
-            }
-          }, 3000);
-        }
+        scheduleFollowUp(data, 5);
       }
     });
 
