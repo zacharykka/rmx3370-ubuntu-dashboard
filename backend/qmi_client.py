@@ -359,3 +359,30 @@ def power_cycle_sim_slot(slot: int, node: int = NODE_MPSS, off_seconds: float = 
         return on_res.returncode == 0
     finally:
         client.close()
+
+
+def register_uim_events(client: QmiServiceSocket) -> dict[str, bool]:
+    """Subscribe a QMI UIM socket to card-status, physical-slot-status, and per-slot REFRESH events.
+
+    Uses message IDs and TLVs verified directly against SDX55M via `qmicli -v`:
+    - 0x002E QMI_UIM_REGISTER_EVENTS: TLV 0x01 = u32 mask (0x01 card-status | 0x10 physical-slot-status)
+    - 0x0044 QMI_UIM_REFRESH_REGISTER_ALL: TLV 0x01 = (session_type, 0), TLV 0x02 = u8 register_flag=1
+      (passive refresh notifications without blocking modem refresh execution)
+    """
+    status = {"events": False, "refresh_slot1": False, "refresh_slot2": False}
+    try:
+        rc, _err, _res = client.rpc(0x002E, [(0x01, struct.pack("<I", 0x00000011))])
+        status["events"] = rc == 0
+    except Exception:
+        pass
+
+    for key, sess_type in (("refresh_slot1", 6), ("refresh_slot2", 7)):
+        try:
+            rc, _err, _res = client.rpc(
+                0x0044,
+                [(0x01, struct.pack("<BB", sess_type, 0)), (0x02, struct.pack("<B", 1))],
+            )
+            status[key] = rc == 0
+        except Exception:
+            pass
+    return status
