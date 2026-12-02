@@ -6,6 +6,12 @@ export class ApiError extends Error {
   }
 }
 
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
 export async function apiRequest<T>(
   path: string,
   options: RequestInit = {}
@@ -30,6 +36,9 @@ export async function apiRequest<T>(
       if (data?.detail) msg = String(data.detail);
     } catch {
       // ignore non-json error body
+    }
+    if (resp.status === 401 && path !== "/api/auth/login" && path !== "/api/auth/me") {
+      unauthorizedHandler?.();
     }
     throw new ApiError(msg, resp.status);
   }

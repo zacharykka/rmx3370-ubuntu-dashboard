@@ -8,8 +8,8 @@ import hmac
 import json
 import threading
 import time
-from collections import defaultdict, deque
-from typing import Any
+from collections import deque
+from typing import Any, Iterable
 
 from fastapi import HTTPException, Request, status
 
@@ -20,27 +20,54 @@ SESSION_TTL_SECONDS = 7 * 24 * 3600
 
 
 class LoginRateLimiter:
-    """Sliding-window per-IP login failure rate limiter."""
+    """Sliding-window per-IP login failure rate limiter with bounded memory."""
 
-    def __init__(self, max_attempts: int = 5, window_seconds: int = 300) -> None:
+    def __init__(
+        self,
+        max_attempts: int = 5,
+        window_seconds: int = 300,
+        max_entries: int = 1024,
+    ) -> None:
         self.max_attempts = max_attempts
         self.window_seconds = window_seconds
+        self.max_entries = max(16, max_entries)
         self._lock = threading.Lock()
-        self._failures: dict[str, deque[float]] = defaultdict(deque)
+        self._failures: dict[str, deque[float]] = {}
 
-    def _prune(self, ip: str, now: float) -> deque[float]:
-        q = self._failures[ip]
+    def _prune(self, ip: str, now: float) -> deque[float] | None:
+        q = self._failures.get(ip)
+        if q is None:
+            return None
         cutoff = now - self.window_seconds
         while q and q[0] < cutoff:
             q.popleft()
+        if not q:
+            self._failures.pop(ip, None)
+            return None
         return q
+
+    def _evict_if_full(self, now: float) -> None:
+        if len(self._failures) < self.max_entries:
+            return
+        cutoff = now - self.window_seconds
+        stale_ips = []
+        for ip, q in self._failures.items():
+            while q and q[0] < cutoff:
+                q.popleft()
+            if not q:
+                stale_ips.append(ip)
+        for ip in stale_ips:
+            self._failures.pop(ip, None)
+        while len(self._failures) >= self.max_entries:
+            oldest_ip = min(self._failures.items(), key=lambda item: item[1][-1])[0]
+            self._failures.pop(oldest_ip, None)
 
     def check(self, ip: str) -> tuple[bool, int]:
         """Return (allowed, retry_after_seconds)."""
         now = time.monotonic()
         with self._lock:
             q = self._prune(ip, now)
-            if len(q) >= self.max_attempts:
+            if q is not None and len(q) >= self.max_attempts:
                 retry_after = max(1, int(self.window_seconds - (now - q[0])))
                 return False, retry_after
             return True, 0
@@ -50,6 +77,10 @@ class LoginRateLimiter:
         now = time.monotonic()
         with self._lock:
             q = self._prune(ip, now)
+            if q is None:
+                self._evict_if_full(now)
+                q = deque()
+                self._failures[ip] = q
             q.append(now)
             remaining = max(0, self.max_attempts - len(q))
             retry_after = (
@@ -62,11 +93,22 @@ class LoginRateLimiter:
             self._failures.pop(ip, None)
 
 
-def get_client_ip(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-    if forwarded:
-        return forwarded
-    return request.client.host if request.client else "unknown"
+def get_client_ip(
+    request: Request,
+    trusted_proxies: Iterable[str] | None = None,
+) -> str:
+    direct_ip = request.client.host if request.client else "unknown"
+    trusted = {"127.0.0.1", "::1"} if trusted_proxies is None else set(trusted_proxies)
+    if direct_ip not in trusted:
+        return direct_ip
+    raw_xff = request.headers.get("x-forwarded-for", "")
+    if not raw_xff:
+        return direct_ip
+    chain = [part.strip() for part in raw_xff.split(",") if part.strip()]
+    for ip in reversed(chain):
+        if ip not in trusted:
+            return ip
+    return chain[0] if chain else direct_ip
 
 
 def create_session_token(config: DashboardConfig, ttl: int = SESSION_TTL_SECONDS) -> str:

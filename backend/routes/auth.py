@@ -27,7 +27,9 @@ def build_auth_router(
 
     @router.post("/api/auth/login")
     def api_login(body: LoginRequest, request: Request, response: Response) -> dict[str, Any]:
-        client_ip = get_client_ip(request)
+        client_ip = get_client_ip(
+            request, trusted_proxies=config.get("trusted_proxies", ["127.0.0.1", "::1"])
+        )
         allowed, retry_after = rate_limiter.check(client_ip)
         if not allowed:
             raise HTTPException(

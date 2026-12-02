@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import struct
 import subprocess
 import threading
@@ -70,6 +71,7 @@ class EsimManager:
         self._cache_lock = threading.Lock()
         self._overview_cache: dict[int, tuple[float, dict[str, Any] | None, str | None]] = {}
         self._cache_ttl = 60.0
+        self._err_cache_ttl = 3.0
 
     def invalidate_cache(self, slot: int | None = None) -> None:
         with self._cache_lock:
@@ -79,17 +81,19 @@ class EsimManager:
                 self._overview_cache.pop(slot, None)
 
     def overview(self, slot: int = 1, force_refresh: bool = False) -> dict[str, Any]:
-        """Return combined {slot, chip, profiles, notifications} with 60s per-slot caching."""
+        """Return combined {slot, chip, profiles, notifications} with 60s success / 3s error caching."""
         now = time.monotonic()
         if not force_refresh:
             with self._cache_lock:
                 entry = self._overview_cache.get(slot)
-                if entry is not None and (now - entry[0]) < self._cache_ttl:
-                    _ts, cached_data, cached_err = entry
-                    if cached_err is not None:
-                        raise RuntimeError(cached_err)
-                    if cached_data is not None:
-                        return cached_data
+                if entry is not None:
+                    ts, cached_data, cached_err = entry
+                    ttl = self._err_cache_ttl if cached_err is not None else self._cache_ttl
+                    if (now - ts) < ttl:
+                        if cached_err is not None:
+                            raise RuntimeError(cached_err)
+                        if cached_data is not None:
+                            return cached_data
 
         try:
             chip = self.chip_info(slot)
@@ -123,68 +127,125 @@ class EsimManager:
         }
 
         with self._lock:
-            bridge = QmiUimApduBridge(slot=slot, node=self.node)
-            proc = subprocess.Popen(
-                [self.lpac_bin] + args,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                env=env,
-                bufsize=1,
-            )
+            bridge: QmiUimApduBridge | None = None
+            proc: subprocess.Popen[bytes] | None = None
             events: list[dict[str, Any]] = []
             lpa_result: dict[str, Any] | None = None
-            try:
-                assert proc.stdout is not None and proc.stdin is not None
-                for raw_line in proc.stdout:
-                    line = raw_line.strip()
-                    if not line:
-                        continue
+            stderr_buf = bytearray()
+            stdout_buf = bytearray()
+            deadline = time.monotonic() + max(5, timeout)
+
+            def handle_stdout_line(raw_bytes: bytes) -> None:
+                nonlocal lpa_result
+                line = raw_bytes.decode("utf-8", errors="replace").strip()
+                if not line:
+                    return
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError:
+                    return
+
+                msg_type = msg.get("type")
+                if msg_type == "apdu":
+                    assert bridge is not None and proc is not None and proc.stdin is not None
+                    payload = msg.get("payload") or {}
+                    fn = payload.get("func")
+                    param = payload.get("param")
                     try:
-                        msg = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-
-                    msg_type = msg.get("type")
-                    if msg_type == "apdu":
-                        payload = msg.get("payload") or {}
-                        fn = payload.get("func")
-                        param = payload.get("param")
-                        try:
-                            if fn in ("connect", "disconnect"):
-                                reply = {"type": "apdu", "payload": {"ecode": 0}}
-                            elif fn == "logic_channel_open":
-                                ch = bridge.open_channel(bytes.fromhex(param) if param else b"")
-                                reply = {"type": "apdu", "payload": {"ecode": ch}}
-                            elif fn == "logic_channel_close":
-                                ch = bytes.fromhex(param)[0] if param else bridge.active_channel
-                                bridge.close_channel(ch)
-                                reply = {"type": "apdu", "payload": {"ecode": 0}}
-                            elif fn == "transmit":
-                                rx = bridge.send_apdu(bytes.fromhex(param))
-                                reply = {
-                                    "type": "apdu",
-                                    "payload": {"ecode": 0, "data": rx.hex().upper()},
-                                }
-                            else:
-                                reply = {"type": "apdu", "payload": {"ecode": -1}}
-                        except Exception:
+                        if fn in ("connect", "disconnect"):
+                            reply = {"type": "apdu", "payload": {"ecode": 0}}
+                        elif fn == "logic_channel_open":
+                            ch = bridge.open_channel(bytes.fromhex(param) if param else b"")
+                            reply = {"type": "apdu", "payload": {"ecode": ch}}
+                        elif fn == "logic_channel_close":
+                            ch = bytes.fromhex(param)[0] if param else bridge.active_channel
+                            bridge.close_channel(ch)
+                            reply = {"type": "apdu", "payload": {"ecode": 0}}
+                        elif fn == "transmit":
+                            rx = bridge.send_apdu(bytes.fromhex(param))
+                            reply = {
+                                "type": "apdu",
+                                "payload": {"ecode": 0, "data": rx.hex().upper()},
+                            }
+                        else:
                             reply = {"type": "apdu", "payload": {"ecode": -1}}
-                        try:
-                            proc.stdin.write(json.dumps(reply) + "\n")
-                            proc.stdin.flush()
-                        except BrokenPipeError:
-                            pass
-                    elif msg_type == "progress":
-                        events.append(msg.get("payload") or {})
-                    elif msg_type == "lpa":
-                        lpa_result = msg.get("payload") or {}
+                    except Exception:
+                        reply = {"type": "apdu", "payload": {"ecode": -1}}
+                    try:
+                        proc.stdin.write((json.dumps(reply) + "\n").encode("utf-8"))
+                        proc.stdin.flush()
+                    except (BrokenPipeError, OSError):
+                        pass
+                elif msg_type == "progress":
+                    events.append(msg.get("payload") or {})
+                elif msg_type == "lpa":
+                    lpa_result = msg.get("payload") or {}
 
-                stderr_text = proc.stderr.read().strip() if proc.stderr else ""
-                proc.wait(timeout=timeout)
+            try:
+                bridge = QmiUimApduBridge(slot=slot, node=self.node)
+                proc = subprocess.Popen(
+                    [self.lpac_bin] + args,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=env,
+                    bufsize=0,
+                )
+                assert proc.stdout is not None and proc.stderr is not None and proc.stdin is not None
+                stdout_fd = proc.stdout.fileno()
+                stderr_fd = proc.stderr.fileno()
+                open_fds = {stdout_fd, stderr_fd}
+
+                while open_fds:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            f"lpac {' '.join(args[:2])} timed out after {timeout}s"
+                        )
+                    ready, _, _ = select.select(list(open_fds), [], [], min(0.5, remaining))
+                    for fd in ready:
+                        try:
+                            chunk = os.read(fd, 4096)
+                        except OSError:
+                            chunk = b""
+                        if not chunk:
+                            open_fds.discard(fd)
+                            continue
+                        if fd == stderr_fd:
+                            if len(stderr_buf) < 65536:
+                                stderr_buf.extend(chunk[: 65536 - len(stderr_buf)])
+                        else:
+                            stdout_buf.extend(chunk)
+                            while b"\n" in stdout_buf:
+                                raw_line, _, rest = stdout_buf.partition(b"\n")
+                                stdout_buf = bytearray(rest)
+                                handle_stdout_line(bytes(raw_line))
+
+                if stdout_buf:
+                    handle_stdout_line(bytes(stdout_buf))
+
+                wait_left = max(1.0, deadline - time.monotonic())
+                proc.wait(timeout=wait_left)
+                stderr_text = stderr_buf.decode("utf-8", errors="replace").strip()
             finally:
-                bridge.close()
+                if proc is not None:
+                    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            try:
+                                pipe.close()
+                            except OSError:
+                                pass
+                    if proc.poll() is None:
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                        try:
+                            proc.wait(timeout=5.0)
+                        except Exception:
+                            pass
+                if bridge is not None:
+                    bridge.close()
 
             if lpa_result is None:
                 raise RuntimeError(stderr_text or f"lpac exited with code {proc.returncode}")

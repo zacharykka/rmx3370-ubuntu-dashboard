@@ -82,6 +82,7 @@ class DashboardConfig:
                 "telemetry_interval_seconds": 2,
                 "lpac_bin": "/usr/local/bin/lpac",
                 "qmi_node": 3,
+                "trusted_proxies": ["127.0.0.1", "::1"],
             }
             self.save()
 
@@ -96,6 +97,7 @@ class DashboardConfig:
             "telemetry_interval_seconds": 2,
             "lpac_bin": "/usr/local/bin/lpac",
             "qmi_node": 3,
+            "trusted_proxies": ["127.0.0.1", "::1"],
         }
         for key, default_value in defaults.items():
             if key not in self.values:

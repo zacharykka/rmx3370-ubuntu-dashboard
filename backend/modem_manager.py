@@ -230,6 +230,27 @@ class ModemController:
         res = run_cmd(["qmicli", "-d", f"qrtr://{self.node}", "--uim-get-slot-status"], timeout=8.0)
         slots = parse_slot_status_output(res.stdout) if res.returncode == 0 else []
 
+        # Read QMI UIM MSISDN and Slot 1 QMI NAS metrics outside the AT serial lock
+        for slot_info in slots:
+            slot_num = slot_info["slot"]
+            card_active = (
+                slot_info.get("card_status") == "present"
+                and slot_info.get("slot_status") != "inactive"
+            )
+            logical_slot = slot_info.get("logical_slot") or slot_num
+            slot_info["msisdn"] = (
+                read_slot_msisdn(logical_slot, node=self.node) if card_active else ""
+            )
+
+        slot1_active = any(
+            s["slot"] == 1
+            and s.get("card_status") == "present"
+            and s.get("slot_status") != "inactive"
+            for s in slots
+        )
+        slot1_qmi_net = query_nas_slot_status(1, node=self.node) if slot1_active else None
+
+        at_fallback_slots: list[dict[str, Any]] = []
         with self._at._lock:
             for slot_info in slots:
                 slot_num = slot_info["slot"]
@@ -237,37 +258,61 @@ class ModemController:
                     slot_info.get("card_status") == "present"
                     and slot_info.get("slot_status") != "inactive"
                 )
-                logical_slot = slot_info.get("logical_slot") or slot_num
-                slot_info["msisdn"] = (
-                    read_slot_msisdn(logical_slot, node=self.node) if card_active else ""
-                )
+                if not card_active:
+                    slot_info["network"] = {
+                        "registration": (
+                            "absent"
+                            if slot_info.get("card_status") != "present"
+                            else "not-registered"
+                        ),
+                        "cs_attached": False,
+                        "ps_attached": False,
+                        "operator": "",
+                        "rat": "",
+                        "rsrp_dbm": None,
+                        "rsrq_db": None,
+                        "snr_db": None,
+                    }
+                    continue
                 try:
                     net = self._at.query_slot_network(slot_num)
-                    if card_active and not slot_info["msisdn"]:
+                    if not slot_info["msisdn"]:
                         try:
                             slot_info["msisdn"] = self._at.query_current_slot_msisdn_unlocked()
                         except Exception:
                             pass
-                    # Enrich Slot 1 with detailed QMI 5G NR / LTE RSRP+SNR if available
-                    if slot_num == 1:
-                        qmi_net = query_nas_slot_status(1, node=self.node)
-                        if qmi_net.get("rat") in ("5G NR", "4G LTE") and qmi_net.get("rsrp_dbm") is not None:
-                            net["rat"] = qmi_net["rat"]
-                            net["rsrp_dbm"] = qmi_net["rsrp_dbm"]
-                            net["rsrq_db"] = qmi_net.get("rsrq_db")
-                            net["snr_db"] = qmi_net.get("snr_db")
-                        if qmi_net.get("mcc") and not net.get("mcc"):
-                            net["mcc"] = qmi_net["mcc"]
-                            net["mnc"] = qmi_net.get("mnc", "")
                     slot_info["network"] = net
                 except Exception as exc:
                     logger.debug("AT network query failed for slot %d: %s", slot_num, exc)
-                    slot_info["network"] = query_nas_slot_status(slot_num, node=self.node)
+                    at_fallback_slots.append(slot_info)
 
             try:
                 self._at.select_slot(self.read_at_sim_slot())
             except Exception:
                 pass
+
+        for slot_info in at_fallback_slots:
+            if slot_info["slot"] == 1 and slot1_qmi_net is not None:
+                slot_info["network"] = slot1_qmi_net
+            else:
+                slot_info["network"] = {"registration": "unavailable", "error": "AT query failed"}
+
+        # Enrich Slot 1 with detailed QMI 5G NR / LTE RSRP+SNR if available
+        if slot1_qmi_net:
+            for slot_info in slots:
+                if slot_info["slot"] == 1 and isinstance(slot_info.get("network"), dict):
+                    net = slot_info["network"]
+                    if (
+                        slot1_qmi_net.get("rat") in ("5G NR", "4G LTE")
+                        and slot1_qmi_net.get("rsrp_dbm") is not None
+                    ):
+                        net["rat"] = slot1_qmi_net["rat"]
+                        net["rsrp_dbm"] = slot1_qmi_net["rsrp_dbm"]
+                        net["rsrq_db"] = slot1_qmi_net.get("rsrq_db")
+                        net["snr_db"] = slot1_qmi_net.get("snr_db")
+                    if slot1_qmi_net.get("mcc") and not net.get("mcc"):
+                        net["mcc"] = slot1_qmi_net["mcc"]
+                        net["mnc"] = slot1_qmi_net.get("mnc", "")
 
         ip_res = run_cmd(["ip", "-4", "-br", "addr", "show", "dev", "rmnet_data0"], timeout=3.0)
         rmnet_up = ip_res.returncode == 0 and "UP" in ip_res.stdout
@@ -316,11 +361,27 @@ class ModemController:
         source: str,
         storage_type: int = -1,
         storage_index: int = -1,
+        storage_indices: list[int] | None = None,
     ) -> bool:
-        ts_key = msg.timestamp[:19] if msg.timestamp else time.strftime("%Y-%m-%dT%H:%M:%S")
-        digest = hashlib.sha256(
-            f"{slot}|{msg.sender}|{ts_key}|{msg.text}".encode("utf-8")
-        ).hexdigest()[:24]
+        indices = sorted(
+            {
+                int(i)
+                for i in (
+                    storage_indices
+                    if storage_indices is not None
+                    else (msg.storage_indices or ([storage_index] if storage_index >= 0 else []))
+                )
+                if int(i) >= 0
+            }
+        )
+        primary_index = indices[0] if indices else storage_index
+        if msg.timestamp:
+            ts_key = msg.timestamp[:19]
+            basis = f"{slot}|{msg.sender}|{ts_key}|{msg.text}"
+        else:
+            stable_ref = msg.raw_digest or ",".join(str(i) for i in indices)
+            basis = f"{slot}|{msg.sender}|notime|{stable_ref}|{msg.text}"
+        digest = hashlib.sha256(basis.encode("utf-8")).hexdigest()[:24]
         dedup_key = f"in:{digest}"
         sms_id, is_new = self.db.upsert_incoming_sms(
             dedup_key=dedup_key,
@@ -330,7 +391,8 @@ class ModemController:
             slot=slot,
             source=source,
             storage_type=storage_type,
-            storage_index=storage_index,
+            storage_index=primary_index,
+            storage_indices=indices,
         )
         if is_new:
             logger.info("Received SMS on SIM %d from %s (%d chars)", slot, msg.sender, len(msg.text))
@@ -343,7 +405,7 @@ class ModemController:
     def _sync_slot_at(self, slot: int) -> int:
         entries, used, total = self._at.list_slot_pdus(slot)
         added = 0
-        persisted_indices: list[int] = []
+        persisted_groups: list[list[int]] = []
 
         for mem_idx, stat, pdu in entries:
             # 0 = REC UNREAD, 1 = REC READ; skip outgoing drafts/sent (2, 3)
@@ -355,26 +417,44 @@ class ModemController:
                 logger.warning("Failed to decode AT SMS PDU (slot=%d idx=%d): %s", slot, mem_idx, exc)
                 continue
 
-            assembled = self._assembler.feed(slot, decoded, time.monotonic())
+            assembled = self._assembler.feed(slot, decoded, time.monotonic(), mem_index=mem_idx)
             if assembled is not None:
+                group_indices = assembled.storage_indices or [mem_idx]
                 if self._store_and_notify(
                     slot=slot,
                     msg=assembled,
                     source="at-pdu",
                     storage_type=1,
-                    storage_index=mem_idx,
+                    storage_index=group_indices[0],
+                    storage_indices=group_indices,
                 ):
                     added += 1
-                persisted_indices.append(mem_idx)
+                persisted_groups.append(group_indices)
 
         # Protect the small modem SMS buffer (typically 11 slots on SDX55M) from ever filling up:
-        # once >= (total - 2) slots are occupied, prune oldest already-saved entries from modem MT.
-        if total > 0 and used >= max(1, total - 2) and persisted_indices:
-            to_prune = sorted(persisted_indices)[: max(1, used - (total - 4))]
+        # once >= (total - 2) slots are occupied, prune oldest persisted messages as WHOLE segment
+        # groups so multipart prefixes are never orphaned in modem MT storage.
+        if total > 0 and used >= max(1, total - 2) and persisted_groups:
+            need = max(1, used - (total - 4))
+            to_prune: list[int] = []
+            seen: set[int] = set()
+            for group in sorted(persisted_groups, key=lambda g: min(g)):
+                for idx in group:
+                    if idx not in seen:
+                        seen.add(idx)
+                        to_prune.append(idx)
+                if len(to_prune) >= need:
+                    break
             for idx in to_prune:
                 try:
                     self._at.delete_slot_sms(slot, idx)
-                    logger.info("Pruned persisted SMS index %d from SIM %d modem buffer (%d/%d)", idx, slot, used, total)
+                    logger.info(
+                        "Pruned persisted SMS index %d from SIM %d modem buffer (%d/%d)",
+                        idx,
+                        slot,
+                        used,
+                        total,
+                    )
                 except Exception as exc:
                     logger.debug("Prune SMS idx %d slot %d failed: %s", idx, slot, exc)
 
@@ -416,18 +496,47 @@ class ModemController:
             record = self.db.delete_sms_record(sms_id)
             if not record:
                 return False
-            if record.get("storage_index", -1) >= 0:
-                slot = int(record.get("slot") or 1)
+            raw_csv = str(record.get("storage_indices") or "").strip()
+            indices: list[int] = []
+            if raw_csv:
+                for tok in raw_csv.split(","):
+                    tok = tok.strip()
+                    if tok.isdigit():
+                        indices.append(int(tok))
+            if not indices and int(record.get("storage_index", -1)) >= 0:
+                indices = [int(record["storage_index"])]
+            slot = int(record.get("slot") or 1)
+            for mem_idx in sorted(set(indices)):
                 try:
-                    self._at.delete_slot_sms(slot, int(record["storage_index"]))
+                    self._at.delete_slot_sms(slot, mem_idx)
                 except Exception as exc:
                     logger.debug(
                         "Modem SMS delete failed (slot=%d idx=%s): %s",
                         slot,
-                        record["storage_index"],
+                        mem_idx,
                         exc,
                     )
             return True
+
+    def _flush_expired_partials(self, now: float) -> None:
+        with self._sync_lock:
+            expired = self._assembler.flush_expired(now)
+            for slot, partial in expired:
+                self._store_and_notify(
+                    slot=slot,
+                    msg=partial,
+                    source="at-partial",
+                    storage_type=1,
+                    storage_index=partial.storage_indices[0] if partial.storage_indices else -1,
+                    storage_indices=partial.storage_indices,
+                )
+                # Remove timed-out orphaned segments from modem MT after DB persistence so they
+                # neither re-enter the assembler endlessly nor exhaust the 11-slot buffer.
+                for idx in partial.storage_indices:
+                    try:
+                        self._at.delete_slot_sms(slot, idx)
+                    except Exception as exc:
+                        logger.debug("Cleanup expired partial idx %d slot %d failed: %s", idx, slot, exc)
 
     def _background_loop(self) -> None:
         last_poll = 0.0
@@ -444,8 +553,10 @@ class ModemController:
                     self.sync_all_sms()
                 except Exception as exc:
                     logger.debug("SMS sync loop error: %s", exc)
-                for slot, partial in self._assembler.flush_expired(now):
-                    self._store_and_notify(slot=slot, msg=partial, source="at-partial")
+                try:
+                    self._flush_expired_partials(now)
+                except Exception as exc:
+                    logger.debug("Flush expired partial SMS error: %s", exc)
                 last_poll = now
 
             if now - last_status_warm >= 18.0:

@@ -34,8 +34,12 @@ export const EsimTab: React.FC<Props> = ({ onConfirm, onToast, onProfileChanged 
 
   const [editingIccid, setEditingIccid] = React.useState<string | null>(null);
   const [nicknameInput, setNicknameInput] = React.useState("");
+  const reqIdRef = React.useRef(0);
+  const activeSlotRef = React.useRef(slot);
+  activeSlotRef.current = slot;
 
   const load = React.useCallback(async (targetSlot: number, refresh = false) => {
+    const reqId = ++reqIdRef.current;
     setLoading(true);
     setErrorMsg("");
     try {
@@ -45,20 +49,28 @@ export const EsimTab: React.FC<Props> = ({ onConfirm, onToast, onProfileChanged 
         profiles: EsimProfile[];
         notifications: EsimNotification[];
       }>(url);
+      if (reqId !== reqIdRef.current || targetSlot !== activeSlotRef.current) return;
       setChip(data.chip);
       setProfiles(data.profiles || []);
       setNotifications(data.notifications || []);
     } catch (err) {
+      if (reqId !== reqIdRef.current || targetSlot !== activeSlotRef.current) return;
       setChip(null);
       setProfiles([]);
       setNotifications([]);
       setErrorMsg((err as Error).message);
     } finally {
-      setLoading(false);
+      if (reqId === reqIdRef.current && targetSlot === activeSlotRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
   React.useEffect(() => {
+    setChip(null);
+    setProfiles([]);
+    setNotifications([]);
+    setEditingIccid(null);
     void load(slot, false);
   }, [slot, load]);
 
@@ -93,12 +105,13 @@ export const EsimTab: React.FC<Props> = ({ onConfirm, onToast, onProfileChanged 
   const handleDownload = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activationCode.trim()) return;
+    const opSlot = slot;
     setDownloading(true);
     try {
       await apiRequest("/api/esim/profiles/download", {
         method: "POST",
         body: JSON.stringify({
-          slot,
+          slot: opSlot,
           activation_code: activationCode.trim(),
           confirmation_code: confirmCode.trim(),
         }),
@@ -106,7 +119,9 @@ export const EsimTab: React.FC<Props> = ({ onConfirm, onToast, onProfileChanged 
       onToast("eSIM Profile 写入成功");
       setActivationCode("");
       setConfirmCode("");
-      await load(slot);
+      if (activeSlotRef.current === opSlot) {
+        await load(opSlot, true);
+      }
     } catch (err) {
       onToast((err as Error).message, "err");
     } finally {
@@ -115,6 +130,7 @@ export const EsimTab: React.FC<Props> = ({ onConfirm, onToast, onProfileChanged 
   };
 
   const toggleProfile = (p: EsimProfile) => {
+    const opSlot = slot;
     const isEnabled = p.profileState === "enabled";
     const endpoint = isEnabled ? "/api/esim/profiles/disable" : "/api/esim/profiles/enable";
     onConfirm({
@@ -128,11 +144,13 @@ export const EsimTab: React.FC<Props> = ({ onConfirm, onToast, onProfileChanged 
         try {
           await apiRequest(endpoint, {
             method: "POST",
-            body: JSON.stringify({ slot, iccid: p.iccid, refresh: true }),
+            body: JSON.stringify({ slot: opSlot, iccid: p.iccid, refresh: true }),
           });
           onProfileChanged?.();
           onToast(isEnabled ? "已停用 Profile" : "已启用 Profile");
-          await load(slot, true);
+          if (activeSlotRef.current === opSlot) {
+            await load(opSlot, true);
+          }
         } catch (err) {
           onToast((err as Error).message, "err");
         }
@@ -141,6 +159,7 @@ export const EsimTab: React.FC<Props> = ({ onConfirm, onToast, onProfileChanged 
   };
 
   const deleteProfile = (p: EsimProfile) => {
+    const opSlot = slot;
     onConfirm({
       title: "永久删除 eSIM Profile",
       message:
@@ -153,11 +172,13 @@ export const EsimTab: React.FC<Props> = ({ onConfirm, onToast, onProfileChanged 
         try {
           await apiRequest("/api/esim/profiles/delete", {
             method: "POST",
-            body: JSON.stringify({ slot, iccid: p.iccid }),
+            body: JSON.stringify({ slot: opSlot, iccid: p.iccid }),
           });
           onProfileChanged?.();
           onToast("eSIM Profile 已删除，如需通知运营商请处理下方通知队列");
-          await load(slot, true);
+          if (activeSlotRef.current === opSlot) {
+            await load(opSlot, true);
+          }
         } catch (err) {
           onToast((err as Error).message, "err");
         }
@@ -166,32 +187,40 @@ export const EsimTab: React.FC<Props> = ({ onConfirm, onToast, onProfileChanged 
   };
 
   const saveNickname = async (iccid: string) => {
+    const opSlot = slot;
     try {
       await apiRequest("/api/esim/profiles/nickname", {
         method: "POST",
-        body: JSON.stringify({ slot, iccid, nickname: nicknameInput }),
+        body: JSON.stringify({ slot: opSlot, iccid, nickname: nicknameInput }),
       });
       onToast("备注名已更新");
       setEditingIccid(null);
-      await load(slot);
+      if (activeSlotRef.current === opSlot) {
+        await load(opSlot, true);
+      }
     } catch (err) {
       onToast((err as Error).message, "err");
     }
   };
 
   const processNotifications = async (seq?: number) => {
+    const opSlot = slot;
     setLoading(true);
     try {
       await apiRequest("/api/esim/notifications/process", {
         method: "POST",
-        body: JSON.stringify({ slot, seq_number: seq ?? null, remove: true }),
+        body: JSON.stringify({ slot: opSlot, seq_number: seq ?? null, remove: true }),
       });
       onToast("通知队列已发送并清理");
-      await load(slot);
+      if (activeSlotRef.current === opSlot) {
+        await load(opSlot, true);
+      }
     } catch (err) {
       onToast((err as Error).message, "err");
     } finally {
-      setLoading(false);
+      if (activeSlotRef.current === opSlot) {
+        setLoading(false);
+      }
     }
   };
 

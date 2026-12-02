@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import smtplib
+import threading
+import time
 import urllib.parse
 from email.message import EmailMessage
 from typing import Any
@@ -26,8 +28,42 @@ SUPPORTED_CHANNELS = (
 
 
 class SmsForwarder:
+    RETRY_BACKOFF_SECONDS = (15.0, 60.0, 180.0, 600.0, 1800.0)
+
     def __init__(self, db: DashboardDB) -> None:
         self.db = db
+        self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
+        self._retry_lock = threading.Lock()
+        self._retry_state: dict[int, tuple[int, float]] = {}
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._wake_event.set()
+        self._thread = threading.Thread(
+            target=self._worker_loop, name="sms-forwarder-worker", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._wake_event.set()
+        if self._thread:
+            self._thread.join(timeout=3.0)
+
+    def enqueue_sms(self, sms: dict[str, Any]) -> None:
+        """Non-blocking trigger so SMS sync never blocks on external webhook/SMTP I/O."""
+        sms_id = sms.get("id")
+        if sms_id is not None:
+            with self._retry_lock:
+                self._retry_state.pop(int(sms_id), None)
+        if self._thread and self._thread.is_alive():
+            self._wake_event.set()
+        else:
+            self.forward_sms(sms)
 
     def matches_rule(self, rule: dict[str, Any], sms: dict[str, Any]) -> bool:
         if not rule.get("enabled"):
@@ -96,6 +132,13 @@ class SmsForwarder:
                     timeout=timeout,
                 )
                 resp.raise_for_status()
+                try:
+                    data = resp.json()
+                except ValueError:
+                    return False, f"Telegram returned non-JSON body (HTTP {resp.status_code})"
+                if not isinstance(data, dict) or data.get("ok") is not True:
+                    err_desc = data.get("description") if isinstance(data, dict) else data
+                    return False, f"Telegram API error: {err_desc}"
                 return True, f"HTTP {resp.status_code}"
 
             if channel == "bark":
@@ -110,6 +153,12 @@ class SmsForwarder:
                 }
                 resp = requests.post(f"{server}/{urllib.parse.quote(device_key)}", json=payload, timeout=timeout)
                 resp.raise_for_status()
+                try:
+                    data = resp.json()
+                except ValueError:
+                    data = None
+                if isinstance(data, dict) and "code" in data and data.get("code") != 200:
+                    return False, f"Bark error (code={data.get('code')}): {data.get('message', '')}"
                 return True, f"HTTP {resp.status_code}"
 
             if channel == "feishu":
@@ -122,6 +171,15 @@ class SmsForwarder:
                     timeout=timeout,
                 )
                 resp.raise_for_status()
+                try:
+                    data = resp.json()
+                except ValueError:
+                    return False, f"Feishu returned non-JSON body (HTTP {resp.status_code})"
+                if isinstance(data, dict):
+                    code = data.get("code", data.get("StatusCode", 0))
+                    if code != 0:
+                        msg = data.get("msg") or data.get("StatusMessage") or str(data)
+                        return False, f"Feishu error (code={code}): {msg}"
                 return True, f"HTTP {resp.status_code}"
 
             if channel == "dingtalk":
@@ -134,6 +192,12 @@ class SmsForwarder:
                     timeout=timeout,
                 )
                 resp.raise_for_status()
+                try:
+                    data = resp.json()
+                except ValueError:
+                    return False, f"DingTalk returned non-JSON body (HTTP {resp.status_code})"
+                if isinstance(data, dict) and data.get("errcode", 0) != 0:
+                    return False, f"DingTalk error (errcode={data.get('errcode')}): {data.get('errmsg', '')}"
                 return True, f"HTTP {resp.status_code}"
 
             if channel == "wecom":
@@ -146,6 +210,12 @@ class SmsForwarder:
                     timeout=timeout,
                 )
                 resp.raise_for_status()
+                try:
+                    data = resp.json()
+                except ValueError:
+                    return False, f"WeCom returned non-JSON body (HTTP {resp.status_code})"
+                if isinstance(data, dict) and data.get("errcode", 0) != 0:
+                    return False, f"WeCom error (errcode={data.get('errcode')}): {data.get('errmsg', '')}"
                 return True, f"HTTP {resp.status_code}"
 
             if channel == "smtp":
@@ -179,28 +249,90 @@ class SmsForwarder:
         except Exception as exc:
             return False, str(exc)
 
-    def forward_sms(self, sms: dict[str, Any]) -> None:
+    def forward_sms(self, sms: dict[str, Any]) -> bool:
         rules = self.db.list_rules()
+        sms_id = sms.get("id")
         matched_any = False
+        all_ok = True
         for rule in rules:
             if not self.matches_rule(rule, sms):
                 continue
             matched_any = True
+            rule_id = rule.get("id")
+            if (
+                sms_id is not None
+                and rule_id is not None
+                and self.db.has_successful_forward_log(int(sms_id), int(rule_id))
+            ):
+                continue
             ok, detail = self.dispatch_to_rule(rule, sms)
             self.db.add_forward_log(
-                sms_id=sms.get("id"),
-                rule_id=rule.get("id"),
+                sms_id=sms_id,
+                rule_id=rule_id,
                 rule_name=rule.get("name", ""),
                 channel=rule.get("channel", ""),
                 status="ok" if ok else "error",
                 detail=detail,
             )
             if not ok:
+                all_ok = False
                 logger.warning("Forward rule '%s' failed: %s", rule.get("name"), detail)
-        if sms.get("id") is not None:
-            self.db.mark_sms_forwarded(int(sms["id"]))
+        if sms_id is not None and (not matched_any or all_ok):
+            self.db.mark_sms_forwarded(int(sms_id))
         if not matched_any:
-            logger.debug("No enabled forward rule matched SMS id=%s", sms.get("id"))
+            logger.debug("No enabled forward rule matched SMS id=%s", sms_id)
+        return not matched_any or all_ok
+
+    def process_pending(self) -> float | None:
+        """Process unforwarded incoming SMS with exponential backoff. Returns seconds until next retry."""
+        pending = self.db.get_unforwarded_incoming()
+        pending_ids = {int(s["id"]) for s in pending}
+        with self._retry_lock:
+            for stale_id in [sid for sid in self._retry_state if sid not in pending_ids]:
+                self._retry_state.pop(stale_id, None)
+        now = time.monotonic()
+        next_wait: float | None = None
+        for sms in pending:
+            if self._stop_event.is_set():
+                break
+            sms_id = int(sms["id"])
+            with self._retry_lock:
+                attempts, due_at = self._retry_state.get(sms_id, (0, 0.0))
+            if due_at > now:
+                wait = due_at - now
+                next_wait = wait if next_wait is None else min(next_wait, wait)
+                continue
+
+            if self.forward_sms(sms):
+                with self._retry_lock:
+                    self._retry_state.pop(sms_id, None)
+            else:
+                if attempts >= len(self.RETRY_BACKOFF_SECONDS):
+                    logger.warning(
+                        "SMS id=%d exceeded max forward retries (%d); marking permanently failed",
+                        sms_id,
+                        attempts + 1,
+                    )
+                    self.db.mark_sms_forwarded(sms_id)
+                    with self._retry_lock:
+                        self._retry_state.pop(sms_id, None)
+                else:
+                    delay = self.RETRY_BACKOFF_SECONDS[attempts]
+                    with self._retry_lock:
+                        self._retry_state[sms_id] = (attempts + 1, time.monotonic() + delay)
+                    next_wait = delay if next_wait is None else min(next_wait, delay)
+        return next_wait
+
+    def _worker_loop(self) -> None:
+        while not self._stop_event.is_set():
+            self._wake_event.clear()
+            try:
+                next_wait = self.process_pending()
+            except Exception as exc:
+                logger.debug("SMS forwarder worker error: %s", exc)
+                next_wait = 15.0
+            timeout = min(next_wait, 60.0) if next_wait is not None else 30.0
+            self._wake_event.wait(timeout=max(0.5, timeout))
 
     def test_rule(self, rule_id: int) -> dict[str, Any]:
         rule = self.db.get_rule(rule_id)

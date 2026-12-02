@@ -183,7 +183,25 @@ export const ApiKeyCard: React.FC<ApiKeyCardProps> = ({ onConfirm, onToast }) =>
   const handleCopyApiKey = async () => {
     if (!apiKey) return;
     try {
-      await navigator.clipboard.writeText(apiKey);
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(apiKey);
+      } else {
+        const textarea = document.createElement("textarea");
+        textarea.value = apiKey;
+        textarea.setAttribute("readonly", "");
+        textarea.style.position = "fixed";
+        textarea.style.top = "-9999px";
+        textarea.style.left = "-9999px";
+        document.body.appendChild(textarea);
+        textarea.focus();
+        textarea.select();
+        textarea.setSelectionRange(0, apiKey.length);
+        const copied = document.execCommand("copy");
+        document.body.removeChild(textarea);
+        if (!copied) {
+          throw new Error("execCommand copy returned false");
+        }
+      }
       setCopiedKey(true);
       onToast("API Key 已复制到剪贴板");
       window.setTimeout(() => setCopiedKey(false), 2000);

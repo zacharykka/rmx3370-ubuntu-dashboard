@@ -49,6 +49,7 @@ def _refresh_qrtr_cache(node: int = NODE_MPSS) -> None:
 
 def ensure_mhi0_qrtr(node: int = NODE_MPSS) -> None:
     """Safely rebind mhi0_IPCR (never Wi-Fi mhi1_IPCR) if MPSS QMI services are missing."""
+    global _QRTR_CACHE_TS
     with _QRTR_LOCK:
         if (node, SVC_UIM) in _QRTR_PORT_CACHE and (time.monotonic() - _QRTR_CACHE_TS) < _QRTR_CACHE_TTL:
             return
@@ -59,19 +60,24 @@ def ensure_mhi0_qrtr(node: int = NODE_MPSS) -> None:
         except Exception:
             pass
 
-    unbind = "/sys/bus/mhi/drivers/qcom_mhi_qrtr/unbind"
-    bind = "/sys/bus/mhi/drivers/qcom_mhi_qrtr/bind"
-    if os.path.exists(unbind) and os.path.exists("/sys/bus/mhi/devices/mhi0_IPCR"):
-        try:
-            with open(unbind, "w", encoding="utf-8") as fh:
-                fh.write("mhi0_IPCR")
-            time.sleep(0.25)
-            with open(bind, "w", encoding="utf-8") as fh:
-                fh.write("mhi0_IPCR")
-            time.sleep(1.0)
-            invalidate_qrtr_cache()
-        except OSError:
-            pass
+        unbind = "/sys/bus/mhi/drivers/qcom_mhi_qrtr/unbind"
+        bind = "/sys/bus/mhi/drivers/qcom_mhi_qrtr/bind"
+        if os.path.exists(unbind) and os.path.exists("/sys/bus/mhi/devices/mhi0_IPCR"):
+            try:
+                with open(unbind, "w", encoding="utf-8") as fh:
+                    fh.write("mhi0_IPCR")
+                time.sleep(0.25)
+                with open(bind, "w", encoding="utf-8") as fh:
+                    fh.write("mhi0_IPCR")
+                time.sleep(1.0)
+                _QRTR_PORT_CACHE.clear()
+                _QRTR_CACHE_TS = 0.0
+                try:
+                    _refresh_qrtr_cache(node)
+                except Exception:
+                    pass
+            except OSError:
+                pass
 
 
 def find_qrtr_port(service_id: int, node: int = NODE_MPSS) -> int:
@@ -159,12 +165,14 @@ class QmiServiceSocket:
 
 
 def query_nas_slot_status(slot: int, node: int = NODE_MPSS) -> dict[str, Any]:
-    """Query live 5G/4G/3G signal and serving system for SIM slot 1 or 2 via QMI NAS."""
-    sub_type = 0 if slot == 1 else 1
+    """Query live 5G/4G/3G signal and serving system for primary SIM slot 1 via QMI NAS."""
+    if slot != 1:
+        return {
+            "registration": "unavailable",
+            "error": "QMI NAS over raw QRTR only supports primary subscription (slot 1)",
+        }
     client = QmiServiceSocket(SVC_NAS, node=node, timeout=4.0)
     try:
-        # QMI_NAS_BIND_SUBSCRIPTION (0x005C): TLV 0x01 = u8 (0=PRIMARY, 1=SECONDARY)
-        client.rpc(0x005C, [(0x01, struct.pack("<B", sub_type))])
         rc_ss, _, res_ss = client.rpc(0x0024)  # GET_SERVING_SYSTEM
         rc_si, _, res_si = client.rpc(0x004F)  # GET_SIGNAL_INFO
 

@@ -26,8 +26,9 @@ if [ ! -x /usr/local/bin/lpac ]; then
 import sys
 p = sys.argv[1]
 s = open(p, encoding="utf-8").read()
-if "if (json_request(" in s:
-    open(p, "w", encoding="utf-8").write(s.replace("if (json_request(", "if (!json_request("))
+if "if (json_request(" not in s:
+    raise SystemExit("Expected json_request() check not found in lpac stdio.c; refusing unverified build")
+open(p, "w", encoding="utf-8").write(s.replace("if (json_request(", "if (!json_request(", 1))
 PY
   cmake -S "$TMP_LPAC/lpac" -B "$TMP_LPAC/build" \
     -DLPAC_WITH_APDU_QMI_QRTR=OFF \
@@ -45,7 +46,9 @@ fi
 echo "[3/4] Syncing dashboard files to ${INSTALL_DIR}..."
 mkdir -p "$INSTALL_DIR" /etc/rmx3370-dashboard /var/lib/rmx3370-dashboard
 if [ "$SCRIPT_DIR" != "$INSTALL_DIR" ]; then
+  rm -rf "$INSTALL_DIR/backend"
   cp -a "$SCRIPT_DIR/backend" "$INSTALL_DIR/"
+  find "$INSTALL_DIR/backend" -type d -name '__pycache__' -exec rm -rf {} +
   mkdir -p "$INSTALL_DIR/frontend"
   if [ -d "$SCRIPT_DIR/frontend/dist" ]; then
     rm -rf "$INSTALL_DIR/frontend/dist"

@@ -1,5 +1,5 @@
 import React from "react";
-import { Plus, Trash2 } from "lucide-react";
+import { Edit3, Plus, Trash2 } from "lucide-react";
 import { apiRequest } from "../../api";
 import { ConfirmState } from "../ConfirmModal";
 import { ForwardRule } from "../../types";
@@ -21,49 +21,114 @@ const CHANNEL_LABELS: Record<string, string> = {
   smtp: "SMTP 邮件",
 };
 
+interface RuleFormState {
+  name: string;
+  channel: string;
+  enabled: boolean;
+  filter_slot: number;
+  filter_sender: string;
+  filter_keyword: string;
+  config: Record<string, string>;
+  smtpUseSsl: boolean;
+}
+
+const defaultRuleForm = (channel = "telegram"): RuleFormState => ({
+  name: "",
+  channel,
+  enabled: true,
+  filter_slot: 0,
+  filter_sender: "",
+  filter_keyword: "",
+  config: channel === "smtp" ? { port: "465" } : {},
+  smtpUseSsl: true,
+});
+
 export const ForwardRulesPanel: React.FC<Props> = ({
   rules,
   onReload,
   onConfirm,
   onToast,
 }) => {
-  const [ruleForm, setRuleForm] = React.useState({
-    name: "",
-    channel: "telegram",
-    filter_slot: 0,
-    filter_sender: "",
-    filter_keyword: "",
-    config: {} as Record<string, string>,
-  });
+  const [editingId, setEditingId] = React.useState<number | null>(null);
+  const [ruleForm, setRuleForm] = React.useState<RuleFormState>(() => defaultRuleForm());
 
   const setCfg = (k: string, v: string) =>
     setRuleForm((prev) => ({ ...prev, config: { ...prev.config, [k]: v } }));
 
-  const handleCreateRule = async (e: React.FormEvent) => {
+  const resetForm = (keepChannel?: string) => {
+    setEditingId(null);
+    setRuleForm(defaultRuleForm(keepChannel || "telegram"));
+  };
+
+  const startEdit = (rule: ForwardRule) => {
+    const rawCfg = rule.config || {};
+    const strCfg: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rawCfg)) {
+      if (k === "use_ssl") continue;
+      if (v !== null && v !== undefined) {
+        strCfg[k] = String(v);
+      }
+    }
+    const useSsl = rawCfg.use_ssl === undefined ? true : Boolean(rawCfg.use_ssl);
+    if (rule.channel === "smtp" && !strCfg.port) {
+      strCfg.port = useSsl ? "465" : "587";
+    }
+    setEditingId(rule.id);
+    setRuleForm({
+      name: rule.name,
+      channel: rule.channel,
+      enabled: rule.enabled,
+      filter_slot: rule.filter_slot || 0,
+      filter_sender: rule.filter_sender || "",
+      filter_keyword: rule.filter_keyword || "",
+      config: strCfg,
+      smtpUseSsl: useSsl,
+    });
+  };
+
+  const buildPayloadConfig = (): Record<string, unknown> => {
+    const out: Record<string, unknown> = { ...ruleForm.config };
+    if (ruleForm.channel === "smtp") {
+      const parsedPort = Number(ruleForm.config.port);
+      out.port =
+        Number.isFinite(parsedPort) && parsedPort >= 1 && parsedPort <= 65535
+          ? Math.trunc(parsedPort)
+          : ruleForm.smtpUseSsl
+            ? 465
+            : 587;
+      out.use_ssl = ruleForm.smtpUseSsl;
+    }
+    return out;
+  };
+
+  const handleSaveRule = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!ruleForm.name.trim()) return;
+    const payload = {
+      name: ruleForm.name.trim(),
+      enabled: editingId !== null ? ruleForm.enabled : true,
+      channel: ruleForm.channel,
+      config: buildPayloadConfig(),
+      filter_slot: ruleForm.filter_slot,
+      filter_sender: ruleForm.filter_sender.trim(),
+      filter_keyword: ruleForm.filter_keyword.trim(),
+    };
     try {
-      await apiRequest("/api/forward/rules", {
-        method: "POST",
-        body: JSON.stringify({
-          name: ruleForm.name.trim(),
-          enabled: true,
-          channel: ruleForm.channel,
-          config: ruleForm.config,
-          filter_slot: ruleForm.filter_slot,
-          filter_sender: ruleForm.filter_sender,
-          filter_keyword: ruleForm.filter_keyword,
-        }),
-      });
-      onToast("转发规则已创建");
-      setRuleForm({
-        name: "",
-        channel: ruleForm.channel,
-        filter_slot: 0,
-        filter_sender: "",
-        filter_keyword: "",
-        config: {},
-      });
+      if (editingId !== null) {
+        await apiRequest(`/api/forward/rules/${editingId}`, {
+          method: "PUT",
+          body: JSON.stringify(payload),
+        });
+        onToast("转发规则已更新");
+        resetForm(ruleForm.channel);
+      } else {
+        await apiRequest("/api/forward/rules", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        onToast("转发规则已创建");
+        resetForm(ruleForm.channel);
+      }
       await onReload();
     } catch (err) {
       onToast((err as Error).message, "err");
@@ -72,10 +137,14 @@ export const ForwardRulesPanel: React.FC<Props> = ({
 
   const handleToggleRule = async (rule: ForwardRule) => {
     try {
+      const nextEnabled = !rule.enabled;
       await apiRequest(`/api/forward/rules/${rule.id}`, {
         method: "PUT",
-        body: JSON.stringify({ ...rule, enabled: !rule.enabled }),
+        body: JSON.stringify({ ...rule, enabled: nextEnabled }),
       });
+      if (editingId === rule.id) {
+        setRuleForm((prev) => ({ ...prev, enabled: nextEnabled }));
+      }
       await onReload();
     } catch (err) {
       onToast((err as Error).message, "err");
@@ -107,6 +176,9 @@ export const ForwardRulesPanel: React.FC<Props> = ({
       onConfirm: async () => {
         try {
           await apiRequest(`/api/forward/rules/${rule.id}`, { method: "DELETE" });
+          if (editingId === rule.id) {
+            resetForm();
+          }
           onToast("规则已删除");
           await onReload();
         } catch (err) {
@@ -118,11 +190,31 @@ export const ForwardRulesPanel: React.FC<Props> = ({
 
   return (
     <>
-      <form onSubmit={handleCreateRule} className="dash-card p-5 space-y-3">
-        <h3 className="flex items-center gap-2 text-sm font-semibold text-slate-800 dark:text-slate-200">
-          <Plus className="h-4 w-4 text-cyan-600 dark:text-cyan-400" /> 新建短信转发规则
-        </h3>
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-4">
+      <form onSubmit={handleSaveRule} className="dash-card p-5 space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="flex items-center gap-2 text-sm font-semibold text-slate-800 dark:text-slate-200">
+            {editingId !== null ? (
+              <>
+                <Edit3 className="h-4 w-4 text-cyan-600 dark:text-cyan-400" /> 编辑短信转发规则 (#
+                {editingId})
+              </>
+            ) : (
+              <>
+                <Plus className="h-4 w-4 text-cyan-600 dark:text-cyan-400" /> 新建短信转发规则
+              </>
+            )}
+          </h3>
+          {editingId !== null && (
+            <button
+              type="button"
+              onClick={() => resetForm()}
+              className="dash-btn-secondary px-2.5 py-1 text-xs"
+            >
+              取消编辑
+            </button>
+          )}
+        </div>
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-5">
           <input
             type="text"
             value={ruleForm.name}
@@ -132,7 +224,15 @@ export const ForwardRulesPanel: React.FC<Props> = ({
           />
           <select
             value={ruleForm.channel}
-            onChange={(e) => setRuleForm({ ...ruleForm, channel: e.target.value, config: {} })}
+            onChange={(e) => {
+              const nextCh = e.target.value;
+              setRuleForm({
+                ...ruleForm,
+                channel: nextCh,
+                config: nextCh === "smtp" ? { port: "465" } : {},
+                smtpUseSsl: true,
+              });
+            }}
             className="dash-input px-3 py-2 text-xs"
           >
             {Object.entries(CHANNEL_LABELS).map(([k, label]) => (
@@ -150,6 +250,13 @@ export const ForwardRulesPanel: React.FC<Props> = ({
             <option value={1}>仅 SIM 卡槽 1</option>
             <option value={2}>仅 SIM 卡槽 2</option>
           </select>
+          <input
+            type="text"
+            value={ruleForm.filter_sender}
+            onChange={(e) => setRuleForm({ ...ruleForm, filter_sender: e.target.value })}
+            placeholder="发件人过滤 (包含匹配，留空全部)"
+            className="dash-input px-3 py-2 text-xs"
+          />
           <input
             type="text"
             value={ruleForm.filter_keyword}
@@ -249,6 +356,40 @@ export const ForwardRulesPanel: React.FC<Props> = ({
                 className="dash-input px-3 py-2 font-mono text-xs"
               />
               <input
+                type="number"
+                min={1}
+                max={65535}
+                value={ruleForm.config.port || ""}
+                onChange={(e) => setCfg("port", e.target.value)}
+                placeholder="端口 (SSL 默认 465 / STARTTLS 587)"
+                className="dash-input px-3 py-2 font-mono text-xs"
+              />
+              <label className="dash-inset flex items-center gap-2 px-3 py-2 text-xs text-slate-700 dark:text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={ruleForm.smtpUseSsl}
+                  onChange={(e) => {
+                    const useSsl = e.target.checked;
+                    setRuleForm((prev) => {
+                      const curPort = prev.config.port || "";
+                      const nextPort =
+                        curPort === "465" && !useSsl
+                          ? "587"
+                          : curPort === "587" && useSsl
+                            ? "465"
+                            : curPort;
+                      return {
+                        ...prev,
+                        smtpUseSsl: useSsl,
+                        config: { ...prev.config, port: nextPort },
+                      };
+                    });
+                  }}
+                  className="h-4 w-4 accent-cyan-600"
+                />
+                启用 SSL (取消则走 STARTTLS)
+              </label>
+              <input
                 type="text"
                 value={ruleForm.config.username || ""}
                 onChange={(e) => setCfg("username", e.target.value)}
@@ -273,13 +414,22 @@ export const ForwardRulesPanel: React.FC<Props> = ({
           )}
         </div>
 
-        <div className="flex justify-end">
+        <div className="flex justify-end gap-2">
+          {editingId !== null && (
+            <button
+              type="button"
+              onClick={() => resetForm()}
+              className="dash-btn-secondary px-4 py-2 text-xs font-medium"
+            >
+              取消
+            </button>
+          )}
           <button
             type="submit"
             disabled={!ruleForm.name.trim()}
             className="rounded-lg bg-cyan-600 px-4 py-2 text-xs font-medium text-white hover:bg-cyan-500 disabled:opacity-40"
           >
-            添加规则
+            {editingId !== null ? "保存修改" : "添加规则"}
           </button>
         </div>
       </form>
@@ -321,6 +471,13 @@ export const ForwardRulesPanel: React.FC<Props> = ({
                   }`}
                 >
                   {r.enabled ? "已启用" : "已暂停"}
+                </button>
+                <button
+                  onClick={() => startEdit(r)}
+                  className="dash-btn-secondary p-1.5"
+                  title="编辑规则"
+                >
+                  <Edit3 className="h-3.5 w-3.5" />
                 </button>
                 <button
                   onClick={() => void handleTestRule(r)}

@@ -7,6 +7,7 @@ import platform
 import shutil
 import socket
 import subprocess
+import threading
 import time
 from collections import deque
 from pathlib import Path
@@ -61,7 +62,13 @@ def _run_quick(cmd: list[str], timeout: float = 2.0) -> str:
 class SystemMonitor:
     """Collects RMX3370 telemetry and keeps a rolling history ring for charts."""
 
-    def __init__(self, history_size: int = 90) -> None:
+    def __init__(
+        self,
+        history_size: int = 90,
+        snapshot_min_interval: float = 1.0,
+        slow_cmd_ttl: float = 8.0,
+    ) -> None:
+        self._lock = threading.Lock()
         self._last_net_ts = time.monotonic()
         self._last_net_io = psutil.net_io_counters(pernic=True)
         self._last_idle_ts = time.monotonic()
@@ -69,6 +76,14 @@ class SystemMonitor:
         psutil.cpu_percent(interval=None, percpu=True)
         self.history: deque[dict[str, Any]] = deque(maxlen=history_size)
         self._oled_reg_paths: dict[str, Path] = self._discover_oled_regulators()
+        self._snapshot_min_interval = max(0.0, snapshot_min_interval)
+        self._cached_snapshot: dict[str, Any] | None = None
+        self._cached_snapshot_ts: float = 0.0
+        self._slow_cmd_ttl = max(0.0, slow_cmd_ttl)
+        self._wifi_cache_ts: float = 0.0
+        self._wifi_cache: tuple[str, int | None] = ("", None)
+        self._systemd_cache_ts: float = 0.0
+        self._systemd_cache: tuple[bool, bool, list[str]] = (False, False, [])
 
     def _discover_oled_regulators(self) -> dict[str, Path]:
         mapping: dict[str, Path] = {}
@@ -231,16 +246,12 @@ class SystemMonitor:
                     )
         return zones
 
-    def _collect_network(self) -> list[dict[str, Any]]:
-        now = time.monotonic()
-        dt = max(now - self._last_net_ts, 0.2)
-        cur_io = psutil.net_io_counters(pernic=True)
-        addrs = psutil.net_if_addrs()
-        stats = psutil.net_if_stats()
-
+    def _read_wifi_info(self, now: float) -> tuple[str, int | None]:
+        if self._wifi_cache_ts > 0.0 and (now - self._wifi_cache_ts) < self._slow_cmd_ttl:
+            return self._wifi_cache
         wifi_ssid = ""
-        wifi_line = _run_quick(["nmcli", "-t", "-f", "ACTIVE,SSID,SIGNAL", "dev", "wifi"])
         wifi_signal: int | None = None
+        wifi_line = _run_quick(["nmcli", "-t", "-f", "ACTIVE,SSID,SIGNAL", "dev", "wifi"])
         for line in wifi_line.splitlines():
             if line.startswith("yes:"):
                 parts = line.split(":")
@@ -250,6 +261,29 @@ class SystemMonitor:
                 except ValueError:
                     wifi_signal = None
                 break
+        self._wifi_cache = (wifi_ssid, wifi_signal)
+        self._wifi_cache_ts = now
+        return self._wifi_cache
+
+    def _read_systemd_status(self, now: float) -> tuple[bool, bool, list[str]]:
+        if self._systemd_cache_ts > 0.0 and (now - self._systemd_cache_ts) < self._slow_cmd_ttl:
+            return self._systemd_cache
+        phosh_active = _run_quick(["systemctl", "is-active", "phosh.service"]) == "active"
+        iio_active = _run_quick(["systemctl", "is-active", "iio-sensor-proxy.service"]) == "active"
+        failed_out = _run_quick(["systemctl", "--failed", "--no-legend", "--no-pager"])
+        failed_units = [line.split()[0] for line in failed_out.splitlines() if line.strip()]
+        self._systemd_cache = (phosh_active, iio_active, failed_units)
+        self._systemd_cache_ts = now
+        return self._systemd_cache
+
+    def _collect_network(self) -> list[dict[str, Any]]:
+        now = time.monotonic()
+        dt = max(now - self._last_net_ts, 0.2)
+        cur_io = psutil.net_io_counters(pernic=True)
+        addrs = psutil.net_if_addrs()
+        stats = psutil.net_if_stats()
+
+        wifi_ssid, wifi_signal = self._read_wifi_info(now)
 
         interfaces = []
         for iface in ("wlp1s0", "usb0", "rmnet_data0"):
@@ -285,10 +319,7 @@ class SystemMonitor:
     def _collect_hardware_status(self) -> dict[str, Any]:
         oled_rails = {name: _read_text(path, "unknown") for name, path in self._oled_reg_paths.items()}
         oled_powered = any(state == "enabled" for state in oled_rails.values())
-        phosh_active = _run_quick(["systemctl", "is-active", "phosh.service"]) == "active"
-        iio_active = _run_quick(["systemctl", "is-active", "iio-sensor-proxy.service"]) == "active"
-        failed_out = _run_quick(["systemctl", "--failed", "--no-legend", "--no-pager"])
-        failed_units = [line.split()[0] for line in failed_out.splitlines() if line.strip()]
+        phosh_active, iio_active, failed_units = self._read_systemd_status(time.monotonic())
         venus_ready = Path("/dev/video0").exists() and Path("/dev/video1").exists()
         haptics_ready = any(
             "aw8697" in _read_text(p / "name").lower()
@@ -311,39 +342,50 @@ class SystemMonitor:
         }
 
     def snapshot(self) -> dict[str, Any]:
-        cpu = self._collect_cpu()
-        mem_disk = self._collect_memory_disk()
-        power = self._collect_power()
-        thermals = self._collect_thermals()
-        network = self._collect_network()
-        hw = self._collect_hardware_status()
+        with self._lock:
+            now = time.monotonic()
+            if (
+                self._cached_snapshot is not None
+                and (now - self._cached_snapshot_ts) < self._snapshot_min_interval
+            ):
+                return self._cached_snapshot
 
-        uptime_sec = int(time.time() - psutil.boot_time())
-        max_temp = max((z["temp_c"] for z in thermals), default=0.0)
-        total_rx = round(sum(n["rx_kbps"] for n in network), 1)
-        total_tx = round(sum(n["tx_kbps"] for n in network), 1)
+            cpu = self._collect_cpu()
+            mem_disk = self._collect_memory_disk()
+            power = self._collect_power()
+            thermals = self._collect_thermals()
+            network = self._collect_network()
+            hw = self._collect_hardware_status()
 
-        point = {
-            "ts": int(time.time()),
-            "cpu": cpu["percent"],
-            "ram": mem_disk["ram_percent"],
-            "temp": max_temp,
-            "soc": power["battery"]["soc_pct"],
-            "rx_kbps": total_rx,
-            "tx_kbps": total_tx,
-        }
-        self.history.append(point)
+            uptime_sec = int(time.time() - psutil.boot_time())
+            max_temp = max((z["temp_c"] for z in thermals), default=0.0)
+            total_rx = round(sum(n["rx_kbps"] for n in network), 1)
+            total_tx = round(sum(n["tx_kbps"] for n in network), 1)
 
-        return {
-            "timestamp": point["ts"],
-            "hostname": socket.gethostname(),
-            "kernel": platform.release(),
-            "uptime_seconds": uptime_sec,
-            "cpu": cpu,
-            "memory_disk": mem_disk,
-            "power": power,
-            "thermals": thermals,
-            "network": network,
-            "hardware": hw,
-            "history": list(self.history),
-        }
+            point = {
+                "ts": int(time.time()),
+                "cpu": cpu["percent"],
+                "ram": mem_disk["ram_percent"],
+                "temp": max_temp,
+                "soc": power["battery"]["soc_pct"],
+                "rx_kbps": total_rx,
+                "tx_kbps": total_tx,
+            }
+            self.history.append(point)
+
+            snap = {
+                "timestamp": point["ts"],
+                "hostname": socket.gethostname(),
+                "kernel": platform.release(),
+                "uptime_seconds": uptime_sec,
+                "cpu": cpu,
+                "memory_disk": mem_disk,
+                "power": power,
+                "thermals": thermals,
+                "network": network,
+                "hardware": hw,
+                "history": list(self.history),
+            }
+            self._cached_snapshot = snap
+            self._cached_snapshot_ts = time.monotonic()
+            return snap

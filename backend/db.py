@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import secrets
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 
 def to_local_iso(ts: str) -> str:
@@ -35,11 +37,20 @@ class DashboardDB:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=15.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
         return conn
 
+    @contextmanager
+    def _tx(self) -> Iterator[sqlite3.Connection]:
+        conn = self._connect()
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
     def _init_schema(self) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._tx() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS sms_messages (
@@ -49,6 +60,7 @@ class DashboardDB:
                     mm_path TEXT DEFAULT '',
                     storage_type INTEGER DEFAULT -1,
                     storage_index INTEGER DEFAULT -1,
+                    storage_indices TEXT DEFAULT '',
                     direction TEXT NOT NULL,
                     slot INTEGER DEFAULT 1,
                     number TEXT NOT NULL,
@@ -88,6 +100,11 @@ class DashboardDB:
                 );
                 """
             )
+            cols = {
+                r["name"] for r in conn.execute("PRAGMA table_info(sms_messages)").fetchall()
+            }
+            if "storage_indices" not in cols:
+                conn.execute("ALTER TABLE sms_messages ADD COLUMN storage_indices TEXT DEFAULT ''")
 
     def upsert_incoming_sms(
         self,
@@ -101,9 +118,16 @@ class DashboardDB:
         mm_path: str = "",
         storage_type: int = -1,
         storage_index: int = -1,
+        storage_indices: list[int] | None = None,
     ) -> tuple[int, bool]:
         """Insert an incoming SMS if dedup_key is unseen and not previously deleted. Returns (id, is_new)."""
-        with self._lock, self._connect() as conn:
+        clean_indices = sorted({int(i) for i in (storage_indices or []) if int(i) >= 0})
+        if not clean_indices and storage_index >= 0:
+            clean_indices = [int(storage_index)]
+        primary_index = clean_indices[0] if clean_indices else storage_index
+        indices_csv = ",".join(str(i) for i in clean_indices)
+
+        with self._lock, self._tx() as conn:
             deleted = conn.execute(
                 "SELECT 1 FROM deleted_sms_keys WHERE dedup_key = ?", (dedup_key,)
             ).fetchone()
@@ -117,16 +141,17 @@ class DashboardDB:
             cur = conn.execute(
                 """
                 INSERT INTO sms_messages
-                    (dedup_key, source, mm_path, storage_type, storage_index,
+                    (dedup_key, source, mm_path, storage_type, storage_index, storage_indices,
                      direction, slot, number, text, sms_timestamp, state, forwarded, created_at)
-                VALUES (?, ?, ?, ?, ?, 'in', ?, ?, ?, ?, ?, 0, ?)
+                VALUES (?, ?, ?, ?, ?, ?, 'in', ?, ?, ?, ?, ?, 0, ?)
                 """,
                 (
                     dedup_key,
                     source,
                     mm_path,
                     storage_type,
-                    storage_index,
+                    primary_index,
+                    indices_csv,
                     slot,
                     number,
                     text,
@@ -147,8 +172,8 @@ class DashboardDB:
         mm_path: str = "",
     ) -> int:
         now = int(time.time())
-        dedup_key = f"out:{slot}:{number}:{now}:{hash(text)}"
-        with self._lock, self._connect() as conn:
+        dedup_key = f"out:{slot}:{number}:{now}:{secrets.token_hex(8)}"
+        with self._lock, self._tx() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO sms_messages
@@ -171,7 +196,7 @@ class DashboardDB:
             return int(cur.lastrowid)
 
     def mark_sms_forwarded(self, sms_id: int) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._tx() as conn:
             conn.execute("UPDATE sms_messages SET forwarded = 1 WHERE id = ?", (sms_id,))
 
     def list_sms(
@@ -181,6 +206,7 @@ class DashboardDB:
         search: str = "",
         limit: int = 120,
     ) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(int(limit), 500))
         clauses = []
         params: list[Any] = []
         if direction in ("in", "out"):
@@ -194,8 +220,8 @@ class DashboardDB:
             like = f"%{search.strip()}%"
             params.extend([like, like])
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        params.append(limit)
-        with self._lock, self._connect() as conn:
+        params.append(safe_limit)
+        with self._lock, self._tx() as conn:
             rows = conn.execute(
                 f"SELECT * FROM sms_messages {where} ORDER BY id DESC LIMIT ?", params
             ).fetchall()
@@ -207,7 +233,7 @@ class DashboardDB:
             return out
 
     def get_sms(self, sms_id: int) -> dict[str, Any] | None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._tx() as conn:
             row = conn.execute("SELECT * FROM sms_messages WHERE id = ?", (sms_id,)).fetchone()
             if not row:
                 return None
@@ -216,7 +242,7 @@ class DashboardDB:
             return item
 
     def delete_sms_record(self, sms_id: int) -> dict[str, Any] | None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._tx() as conn:
             row = conn.execute("SELECT * FROM sms_messages WHERE id = ?", (sms_id,)).fetchone()
             if not row:
                 return None
@@ -238,16 +264,21 @@ class DashboardDB:
             return record
 
     def get_unforwarded_incoming(self) -> list[dict[str, Any]]:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._tx() as conn:
             rows = conn.execute(
                 "SELECT * FROM sms_messages WHERE direction = 'in' AND forwarded = 0 ORDER BY id ASC"
             ).fetchall()
-            return [dict(r) for r in rows]
+            out = []
+            for r in rows:
+                item = dict(r)
+                item["sms_timestamp"] = to_local_iso(item.get("sms_timestamp", ""))
+                out.append(item)
+            return out
 
     # --- Forwarding Rules ---
 
     def list_rules(self) -> list[dict[str, Any]]:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._tx() as conn:
             rows = conn.execute("SELECT * FROM forward_rules ORDER BY id DESC").fetchall()
             result = []
             for r in rows:
@@ -267,7 +298,7 @@ class DashboardDB:
         filter_sender: str = "",
         filter_keyword: str = "",
     ) -> dict[str, Any]:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._tx() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO forward_rules
@@ -289,7 +320,7 @@ class DashboardDB:
         return self.get_rule(rule_id)  # type: ignore[return-value]
 
     def get_rule(self, rule_id: int) -> dict[str, Any] | None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._tx() as conn:
             row = conn.execute("SELECT * FROM forward_rules WHERE id = ?", (rule_id,)).fetchone()
             if not row:
                 return None
@@ -309,7 +340,7 @@ class DashboardDB:
         filter_slot = int(fields.get("filter_slot", existing.get("filter_slot", 0)) or 0)
         filter_sender = str(fields.get("filter_sender", existing["filter_sender"])).strip()
         filter_keyword = str(fields.get("filter_keyword", existing["filter_keyword"])).strip()
-        with self._lock, self._connect() as conn:
+        with self._lock, self._tx() as conn:
             conn.execute(
                 """
                 UPDATE forward_rules
@@ -331,7 +362,7 @@ class DashboardDB:
         return self.get_rule(rule_id)
 
     def delete_rule(self, rule_id: int) -> bool:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._tx() as conn:
             cur = conn.execute("DELETE FROM forward_rules WHERE id = ?", (rule_id,))
             return cur.rowcount > 0
 
@@ -344,7 +375,7 @@ class DashboardDB:
         status: str,
         detail: str,
     ) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._tx() as conn:
             conn.execute(
                 """
                 INSERT INTO forward_logs
@@ -361,8 +392,21 @@ class DashboardDB:
             )
 
     def list_forward_logs(self, limit: int = 80) -> list[dict[str, Any]]:
-        with self._lock, self._connect() as conn:
+        safe_limit = max(1, min(int(limit), 500))
+        with self._lock, self._tx() as conn:
             rows = conn.execute(
-                "SELECT * FROM forward_logs ORDER BY id DESC LIMIT ?", (limit,)
+                "SELECT * FROM forward_logs ORDER BY id DESC LIMIT ?", (safe_limit,)
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def has_successful_forward_log(self, sms_id: int, rule_id: int) -> bool:
+        with self._lock, self._tx() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM forward_logs
+                WHERE sms_id = ? AND rule_id = ? AND status = 'ok'
+                LIMIT 1
+                """,
+                (sms_id, rule_id),
+            ).fetchone()
+            return row is not None

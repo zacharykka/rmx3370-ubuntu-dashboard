@@ -10,7 +10,7 @@ import {
   Sliders,
   Sun,
 } from "lucide-react";
-import { apiRequest } from "./api";
+import { apiRequest, setUnauthorizedHandler } from "./api";
 import { ConfirmModal, ConfirmState } from "./components/ConfirmModal";
 import { EsimTab } from "./tabs/EsimTab";
 import { HardwareTab } from "./tabs/HardwareTab";
@@ -76,6 +76,16 @@ export default function App() {
   }, [toast]);
 
   React.useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setAuthenticated(false);
+      setStreamConnected(false);
+      setTelemetry(null);
+      setLoginError("登录会话已过期，请重新登录");
+    });
+    return () => setUnauthorizedHandler(null);
+  }, []);
+
+  React.useEffect(() => {
     apiRequest<{ authenticated: boolean }>("/api/auth/me")
       .then((res) => setAuthenticated(res.authenticated))
       .catch(() => setAuthenticated(false))
@@ -84,6 +94,7 @@ export default function App() {
 
   React.useEffect(() => {
     if (!authenticated) return;
+    let lastAuthRecheck = 0;
     const es = new EventSource("/api/stream");
     es.onopen = () => setStreamConnected(true);
     es.onmessage = (ev) => {
@@ -93,7 +104,22 @@ export default function App() {
         // ignore malformed chunk
       }
     };
-    es.onerror = () => setStreamConnected(false);
+    es.onerror = () => {
+      setStreamConnected(false);
+      const now = Date.now();
+      if (now - lastAuthRecheck > 5000) {
+        lastAuthRecheck = now;
+        apiRequest<{ authenticated: boolean }>("/api/auth/me")
+          .then((res) => {
+            if (!res.authenticated) {
+              setAuthenticated(false);
+              setTelemetry(null);
+              setLoginError("登录会话已过期，请重新登录");
+            }
+          })
+          .catch(() => {});
+      }
+    };
     return () => es.close();
   }, [authenticated]);
 

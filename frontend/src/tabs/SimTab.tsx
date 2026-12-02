@@ -25,6 +25,8 @@ export const SimTab: React.FC<Props> = ({
     apn: "",
     metric: 700,
   });
+  const wwanInitializedRef = React.useRef(false);
+  const wwanDirtyRef = React.useRef(false);
   const [actionOut, setActionOut] = React.useState("");
 
   const load = React.useCallback(
@@ -34,7 +36,10 @@ export const SimTab: React.FC<Props> = ({
         const url = refresh ? "/api/sim/status?refresh=1" : "/api/sim/status";
         const data = await apiRequest<SimCellularStatus>(url);
         setStatus(data);
-        setWwanForm(data.wwan.config);
+        if (!wwanInitializedRef.current || !wwanDirtyRef.current) {
+          setWwanForm(data.wwan.config);
+          wwanInitializedRef.current = true;
+        }
         return data;
       } catch (err) {
         onToast((err as Error).message, "err");
@@ -116,6 +121,7 @@ export const SimTab: React.FC<Props> = ({
         method: "PUT",
         body: JSON.stringify(wwanForm),
       });
+      wwanDirtyRef.current = false;
       onToast("5G 蜂窝网络配置已保存");
       await load();
     } catch (err) {
@@ -286,7 +292,10 @@ export const SimTab: React.FC<Props> = ({
             数据卡槽
             <select
               value={wwanForm.slot}
-              onChange={(e) => setWwanForm({ ...wwanForm, slot: Number(e.target.value) })}
+              onChange={(e) => {
+                wwanDirtyRef.current = true;
+                setWwanForm({ ...wwanForm, slot: Number(e.target.value) });
+              }}
               className="dash-input mt-1 w-full px-2.5 py-2 text-sm"
             >
               <option value={1}>SIM 卡槽 1</option>
@@ -298,7 +307,10 @@ export const SimTab: React.FC<Props> = ({
             <input
               type="text"
               value={wwanForm.apn}
-              onChange={(e) => setWwanForm({ ...wwanForm, apn: e.target.value })}
+              onChange={(e) => {
+                wwanDirtyRef.current = true;
+                setWwanForm({ ...wwanForm, apn: e.target.value });
+              }}
               placeholder="cmnet / 3gnet / ctnet"
               className="dash-input mt-1 w-full px-2.5 py-2 font-mono text-sm"
             />
@@ -310,7 +322,10 @@ export const SimTab: React.FC<Props> = ({
               min={10}
               max={10000}
               value={wwanForm.metric}
-              onChange={(e) => setWwanForm({ ...wwanForm, metric: Number(e.target.value) })}
+              onChange={(e) => {
+                wwanDirtyRef.current = true;
+                setWwanForm({ ...wwanForm, metric: Number(e.target.value) });
+              }}
               className="dash-input mt-1 w-full px-2.5 py-2 font-mono text-sm"
             />
           </label>
@@ -319,7 +334,10 @@ export const SimTab: React.FC<Props> = ({
               <input
                 type="checkbox"
                 checked={wwanForm.autostart}
-                onChange={(e) => setWwanForm({ ...wwanForm, autostart: e.target.checked })}
+                onChange={(e) => {
+                  wwanDirtyRef.current = true;
+                  setWwanForm({ ...wwanForm, autostart: e.target.checked });
+                }}
                 className="h-4 w-4 accent-cyan-600"
               />
               开机自动拨号

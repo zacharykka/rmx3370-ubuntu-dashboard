@@ -37,7 +37,7 @@ monitor = SystemMonitor(history_size=90)
 forwarder = SmsForwarder(db)
 modem = ModemController(
     db=db,
-    on_new_sms=forwarder.forward_sms,
+    on_new_sms=forwarder.enqueue_sms,
     node=int(config.get("qmi_node", 3)),
     poll_seconds=int(config.get("sms_poll_seconds", 5)),
 )
@@ -65,12 +65,14 @@ async def lifespan(_app: FastAPI):
             "Initialized default admin password in %s (change it in Settings immediately!)",
             config.path,
         )
+    forwarder.start()
     modem.start()
     # Warm eSIM Slot 1/2 overview cache in background so first tab switch is instant
     asyncio.create_task(asyncio.to_thread(_warm_esim_cache))
     yield
     _shutdown_event.set()
     modem.stop()
+    forwarder.stop()
 
 
 def auth_guard(request: Request) -> None:
@@ -94,18 +96,24 @@ app.include_router(
 
 # --- Frontend Static Hosting (Vite dist/) ---
 
-FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+FRONTEND_DIST = (Path(__file__).resolve().parent.parent / "frontend" / "dist").resolve()
 if (FRONTEND_DIST / "assets").is_dir():
     app.mount("/assets", StaticFiles(directory=str(FRONTEND_DIST / "assets")), name="assets")
 
 
 @app.get("/{full_path:path}")
 def serve_spa(full_path: str) -> Response:
-    if full_path.startswith("api/"):
+    if full_path == "api" or full_path.startswith("api/"):
         raise HTTPException(status_code=404, detail="API endpoint not found")
-    candidate = FRONTEND_DIST / full_path
-    if full_path and candidate.is_file():
-        return FileResponse(str(candidate))
+    if full_path:
+        try:
+            candidate = (FRONTEND_DIST / full_path).resolve()
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=404, detail="Not found") from exc
+        if not candidate.is_relative_to(FRONTEND_DIST):
+            raise HTTPException(status_code=404, detail="Not found")
+        if candidate.is_file():
+            return FileResponse(str(candidate))
     index_html = FRONTEND_DIST / "index.html"
     if index_html.is_file():
         return FileResponse(str(index_html))

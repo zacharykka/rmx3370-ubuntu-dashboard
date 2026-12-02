@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Callable
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from ..db import DashboardDB
 from ..modem_manager import ModemController
@@ -26,7 +26,7 @@ def build_sms_router(
         direction: str | None = None,
         slot: int | None = None,
         search: str = "",
-        limit: int = 120,
+        limit: int = Query(default=120, ge=1, le=500),
     ) -> dict[str, Any]:
         return {"messages": db.list_sms(direction=direction, slot=slot, search=search, limit=limit)}
 
@@ -91,7 +91,7 @@ def build_sms_router(
             raise HTTPException(status_code=404, detail="Rule not found") from exc
 
     @router.get("/api/forward/logs")
-    def api_forward_logs(limit: int = 80) -> dict[str, Any]:
+    def api_forward_logs(limit: int = Query(default=80, ge=1, le=500)) -> dict[str, Any]:
         return {"logs": db.list_forward_logs(limit=limit)}
 
     return router
