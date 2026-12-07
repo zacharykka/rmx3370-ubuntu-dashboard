@@ -97,13 +97,51 @@ class AtDualSimClient:
                 break
         return bytes(drained)
 
+    def _write_all_unlocked(self, fd: int, data: bytes, timeout: float = 5.0) -> None:
+        """Write every byte to an O_NONBLOCK AT descriptor before deadline or fail."""
+        view = memoryview(data)
+        total = 0
+        deadline = time.monotonic() + max(0.2, timeout)
+        while total < len(view):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"Timed out writing to AT device {self.device}")
+            _, writable, _ = select.select([], [fd], [], min(0.2, remaining))
+            if not writable:
+                continue
+            try:
+                written = os.write(fd, view[total:])
+            except BlockingIOError:
+                continue
+            except OSError:
+                self.close()
+                raise
+            if written <= 0:
+                self.close()
+                raise EOFError(f"AT device {self.device} closed during write")
+            total += written
+
+    @staticmethod
+    def _has_terminal_response(buf: bytes) -> bool:
+        if (
+            b"\r\nOK\r\n" in buf
+            or buf.startswith(b"OK\r\n")
+            or buf.endswith(b"\nOK\r\n")
+            or b"\r\nERROR\r\n" in buf
+            or buf.startswith(b"ERROR\r\n")
+            or buf.endswith(b"\nERROR\r\n")
+        ):
+            return True
+        return re.search(rb"(?:^|\r\n|\n)\+CM[ES] ERROR:[^\r\n]*\r?\n", buf) is not None
+
     def _cmd_unlocked(self, command: str, timeout: float = 2.5) -> str:
         fd = self._ensure_open()
         try:
             self._drain_unlocked(fd)
-            os.write(fd, (command + "\r").encode("ascii"))
+            self._write_all_unlocked(fd, (command + "\r").encode("ascii"), timeout=min(timeout, 2.0))
             buf = bytearray()
             deadline = time.monotonic() + timeout
+            completed = False
             while time.monotonic() < deadline:
                 wait = min(0.15, max(0.01, deadline - time.monotonic()))
                 ready, _, _ = select.select([fd], [], [], wait)
@@ -114,18 +152,17 @@ class AtDualSimClient:
                 except BlockingIOError:
                     continue
                 if not chunk:
-                    continue
+                    self.close()
+                    raise EOFError(f"AT device {self.device} closed (EOF) during {command}")
                 buf.extend(chunk)
-                if (
-                    b"\r\nOK\r\n" in buf
-                    or buf.startswith(b"OK\r\n")
-                    or buf.endswith(b"\nOK\r\n")
-                    or b"\r\nERROR\r\n" in buf
-                    or buf.startswith(b"ERROR\r\n")
-                    or b"+CMS ERROR:" in buf
-                    or b"+CME ERROR:" in buf
-                ):
+                if self._has_terminal_response(buf):
+                    completed = True
                     break
+            if not completed:
+                partial = buf.decode("latin1", errors="replace").strip()
+                raise TimeoutError(
+                    f"AT command {command!r} timed out after {timeout:.1f}s (partial={partial!r})"
+                )
             return buf.decode("latin1", errors="replace").strip()
         except OSError:
             self.close()
@@ -150,13 +187,23 @@ class AtDualSimClient:
             try:
                 fd = self._ensure_open()
             except Exception:
+                time.sleep(min(max(wait_seconds, 0.0), 0.5))
                 return False
-            ready, _, _ = select.select([fd], [], [], wait_seconds)
+            try:
+                ready, _, _ = select.select([fd], [], [], wait_seconds)
+            except OSError:
+                self.close()
+                return False
             if not ready:
                 return False
             try:
                 chunk = os.read(fd, 4096)
+            except BlockingIOError:
+                return False
             except OSError:
+                self.close()
+                return False
+            if not chunk:
                 self.close()
                 return False
             return b"+CMTI:" in chunk
@@ -252,15 +299,28 @@ class AtDualSimClient:
         i = 0
         while i < len(lines):
             m = re.match(r"\+CMGL:\s*(\d+),(\d+),", lines[i])
-            if m and i + 1 < len(lines):
-                mem_idx = int(m.group(1))
-                stat = int(m.group(2))
-                pdu_hex = lines[i + 1]
-                if re.fullmatch(r"[0-9A-Fa-f]+", pdu_hex) and len(pdu_hex) % 2 == 0:
-                    entries.append((mem_idx, stat, bytes.fromhex(pdu_hex)))
-                i += 2
-            else:
+            if not m:
                 i += 1
+                continue
+            mem_idx = int(m.group(1))
+            stat = int(m.group(2))
+            j = i + 1
+            while j < len(lines):
+                cand = lines[j]
+                if re.fullmatch(r"[0-9A-Fa-f]+", cand) and len(cand) % 2 == 0:
+                    entries.append((mem_idx, stat, bytes.fromhex(cand)))
+                    j += 1
+                    break
+                if (
+                    cand.startswith("+CMGL:")
+                    or cand in ("OK", "ERROR")
+                    or cand.startswith("+CMS ERROR:")
+                    or cand.startswith("+CME ERROR:")
+                ):
+                    break
+                # Skip interleaved URCs such as +CMTI: or +CEREG:
+                j += 1
+            i = j
         return entries, used, total
 
     def delete_slot_sms(self, slot: int, mem_index: int) -> bool:
@@ -284,41 +344,74 @@ class AtDualSimClient:
                     raise ValueError("Encoded SMS PDU has invalid TPDU length")
 
                 self._drain_unlocked(fd)
-                os.write(fd, f"AT+CMGS={tpdu_len}\r".encode("ascii"))
+                self._write_all_unlocked(fd, f"AT+CMGS={tpdu_len}\r".encode("ascii"), timeout=3.0)
 
                 prompt_buf = bytearray()
                 prompt_deadline = time.monotonic() + 5.0
                 got_prompt = False
                 while time.monotonic() < prompt_deadline:
-                    ready, _, _ = select.select([fd], [], [], 0.1)
+                    wait = min(0.1, max(0.01, prompt_deadline - time.monotonic()))
+                    ready, _, _ = select.select([fd], [], [], wait)
                     if not ready:
                         continue
-                    chunk = os.read(fd, 1024)
+                    try:
+                        chunk = os.read(fd, 1024)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        self.close()
+                        raise
+                    if not chunk:
+                        self.close()
+                        raise EOFError(f"AT device {self.device} closed while waiting for AT+CMGS '>' prompt")
                     prompt_buf.extend(chunk)
                     if b">" in prompt_buf:
                         got_prompt = True
                         break
-                    if b"ERROR" in prompt_buf:
+                    if (
+                        b"\r\nERROR\r\n" in prompt_buf
+                        or prompt_buf.startswith(b"ERROR\r\n")
+                        or re.search(rb"(?:^|\r\n|\n)\+CM[ES] ERROR:[^\r\n]*\r?\n", prompt_buf)
+                    ):
                         raise RuntimeError(
                             f"AT+CMGS prompt rejected: {prompt_buf.decode('latin1', 'replace').strip()}"
                         )
                 if not got_prompt:
-                    os.write(fd, b"\x1b")  # ESC to abort
+                    try:
+                        self._write_all_unlocked(fd, b"\x1b", timeout=1.0)  # ESC to abort
+                    except Exception:
+                        pass
                     raise TimeoutError("Timed out waiting for AT+CMGS '>' prompt")
 
-                os.write(fd, pdu.hex().upper().encode("ascii") + b"\x1a")
+                self._write_all_unlocked(
+                    fd, pdu.hex().upper().encode("ascii") + b"\x1a", timeout=5.0
+                )
 
                 resp_buf = bytearray()
                 send_deadline = time.monotonic() + 30.0
                 while time.monotonic() < send_deadline:
-                    ready, _, _ = select.select([fd], [], [], 0.2)
+                    wait = min(0.2, max(0.01, send_deadline - time.monotonic()))
+                    ready, _, _ = select.select([fd], [], [], wait)
                     if not ready:
                         continue
-                    chunk = os.read(fd, 4096)
+                    try:
+                        chunk = os.read(fd, 4096)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        self.close()
+                        raise
+                    if not chunk:
+                        self.close()
+                        raise EOFError(f"AT device {self.device} closed while sending SMS on SIM {slot}")
                     resp_buf.extend(chunk)
-                    if b"\r\nOK\r\n" in resp_buf:
+                    if b"\r\nOK\r\n" in resp_buf or resp_buf.startswith(b"OK\r\n"):
                         break
-                    if b"\r\nERROR\r\n" in resp_buf or b"+CMS ERROR:" in resp_buf:
+                    if (
+                        b"\r\nERROR\r\n" in resp_buf
+                        or resp_buf.startswith(b"ERROR\r\n")
+                        or re.search(rb"(?:^|\r\n|\n)\+CM[ES] ERROR:[^\r\n]*\r?\n", resp_buf)
+                    ):
                         detail = resp_buf.decode("latin1", errors="replace").strip()
                         raise RuntimeError(f"AT+CMGS failed on SIM {slot}: {detail}")
                 else:

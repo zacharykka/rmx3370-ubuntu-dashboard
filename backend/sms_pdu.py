@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import random
 from dataclasses import dataclass, field
@@ -40,6 +41,7 @@ class DecodedSMS:
     concat_seq: int = 1
     storage_indices: list[int] = field(default_factory=list)
     raw_digest: str = ""
+    segment_digests: list[str] = field(default_factory=list)
 
 
 def _decode_semi_octets(raw: bytes, digits_count: int | None = None) -> str:
@@ -118,11 +120,29 @@ def _pack_gsm7(septets: list[int], pad_bits: int = 0) -> bytes:
 def _decode_scts(raw: bytes) -> str:
     if len(raw) < 7:
         return ""
-    parts = [((b & 0x0F) * 10 + ((b >> 4) & 0x0F)) for b in raw[:6]]
+    parts: list[int] = []
+    for b in raw[:6]:
+        lo = b & 0x0F
+        hi = (b >> 4) & 0x0F
+        if lo > 9 or hi > 9:
+            return ""
+        parts.append(lo * 10 + hi)
     year, month, day, hour, minute, second = parts
+    if not (0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 59):
+        return ""
+    try:
+        datetime.date(2000 + year, month, day)
+    except ValueError:
+        return ""
     tz_byte = raw[6]
+    tz_lo = tz_byte & 0x07
+    tz_hi = (tz_byte >> 4) & 0x0F
+    if tz_lo > 9 or tz_hi > 9:
+        return ""
     sign = "-" if (tz_byte & 0x08) else "+"
-    tz_q = ((tz_byte & 0x07) * 10) + ((tz_byte >> 4) & 0x0F)
+    tz_q = tz_lo * 10 + tz_hi
+    if tz_q > 56:  # max valid UTC offset is +-14:00 (56 quarter-hours)
+        return ""
     tz_h, tz_m = divmod(tz_q * 15, 60)
     return f"20{year:02d}-{month:02d}-{day:02d}T{hour:02d}:{minute:02d}:{second:02d}{sign}{tz_h:02d}:{tz_m:02d}"
 
@@ -190,6 +210,8 @@ def decode_sms_deliver_pdu(pdu: bytes) -> DecodedSMS:
         while pos + 2 <= udh_bytes:
             iei = ud[pos]
             iedl = ud[pos + 1]
+            if pos + 2 + iedl > udh_bytes:
+                break
             ied = ud[pos + 2 : pos + 2 + iedl]
             if iei == 0x00 and len(ied) >= 3:
                 concat_ref, concat_total, concat_seq = ied[0], ied[1], ied[2]
@@ -201,10 +223,12 @@ def decode_sms_deliver_pdu(pdu: bytes) -> DecodedSMS:
     # Determine coding from DCS (3GPP TS 23.038: 00xx, 01xx auto-delete, 1110xxxx, 1111xxxx)
     coding = _dcs_to_coding(dcs)
     if coding == 2:  # UCS-2 (UTF-16BE)
-        payload = ud[udh_bytes:]
+        ud_end = min(udl, len(ud))
+        payload = ud[udh_bytes:ud_end] if udh_bytes < ud_end else b""
         text = payload.decode("utf-16-be", errors="replace")
     elif coding == 1:  # 8-bit binary / UTF-8 fallback
-        payload = ud[udh_bytes:]
+        ud_end = min(udl, len(ud))
+        payload = ud[udh_bytes:ud_end] if udh_bytes < ud_end else b""
         text = payload.decode("utf-8", errors="replace")
     else:  # GSM 7-bit
         if udh_bytes > 0:
@@ -215,6 +239,7 @@ def decode_sms_deliver_pdu(pdu: bytes) -> DecodedSMS:
         else:
             text = _unpack_gsm7(ud, udl, skip_bits=0)
 
+    digest = hashlib.sha256(pdu).hexdigest()[:24]
     return DecodedSMS(
         sender=sender or "Unknown",
         text=text,
@@ -222,7 +247,8 @@ def decode_sms_deliver_pdu(pdu: bytes) -> DecodedSMS:
         concat_ref=concat_ref,
         concat_total=concat_total,
         concat_seq=concat_seq,
-        raw_digest=hashlib.sha256(pdu).hexdigest()[:24],
+        raw_digest=digest,
+        segment_digests=[digest],
     )
 
 
@@ -297,6 +323,8 @@ def encode_sms_submit_pdus(destination: str, text: str) -> list[bytes]:
             # Multipart GSM-7: 6-byte UDH takes 7 septets -> max 153 septets/part
             chunks = _split_gsm7_chunks(gsm7, max_len=153)
             total = len(chunks)
+            if total > 255:
+                raise ValueError(f"Message too long ({total} segments; 3GPP UDH limit is 255)")
             for seq, chunk in enumerate(chunks, start=1):
                 udh = bytes([0x05, 0x00, 0x03, ref, total, seq])
                 udl = 7 + len(chunk)
@@ -313,6 +341,8 @@ def encode_sms_submit_pdus(destination: str, text: str) -> list[bytes]:
             # Multipart UCS-2: 6-byte UDH -> max 134 bytes (67 code units) per part
             chunks = _split_ucs2_chunks(raw_u16, max_bytes=134)
             total = len(chunks)
+            if total > 255:
+                raise ValueError(f"Message too long ({total} segments; 3GPP UDH limit is 255)")
             for seq, chunk in enumerate(chunks, start=1):
                 udh = bytes([0x05, 0x00, 0x03, ref, total, seq])
                 ud = udh + chunk
@@ -342,12 +372,18 @@ class MultipartAssembler:
             or not (1 <= msg.concat_seq <= msg.concat_total)
         ):
             indices = [mem_index] if mem_index is not None else list(msg.storage_indices)
+            seg_digests = (
+                list(msg.segment_digests)
+                if msg.segment_digests
+                else ([msg.raw_digest] if msg.raw_digest else [])
+            )
             return DecodedSMS(
                 sender=msg.sender,
                 text=msg.text,
                 timestamp=msg.timestamp,
                 storage_indices=indices,
                 raw_digest=msg.raw_digest,
+                segment_digests=seg_digests,
             )
         key = (slot, msg.sender, msg.concat_ref, msg.concat_total)
         bucket = self._buckets.setdefault(
@@ -356,6 +392,7 @@ class MultipartAssembler:
                 "parts": {},
                 "indices": set(),
                 "digests": {},
+                "all_digests": set(),
                 "timestamp": msg.timestamp,
                 "created": now,
             },
@@ -365,6 +402,10 @@ class MultipartAssembler:
             bucket["indices"].add(mem_index)
         if msg.raw_digest:
             bucket["digests"][msg.concat_seq] = msg.raw_digest
+            bucket["all_digests"].add(msg.raw_digest)
+        for d in msg.segment_digests:
+            if d:
+                bucket["all_digests"].add(d)
         if not bucket["timestamp"] and msg.timestamp:
             bucket["timestamp"] = msg.timestamp
         if len(bucket["parts"]) >= msg.concat_total:
@@ -378,6 +419,7 @@ class MultipartAssembler:
                 if any(digest_parts)
                 else ""
             )
+            seg_digests = sorted(bucket["all_digests"])
             ts = bucket["timestamp"]
             self._buckets.pop(key, None)
             return DecodedSMS(
@@ -386,6 +428,7 @@ class MultipartAssembler:
                 timestamp=ts,
                 storage_indices=indices,
                 raw_digest=raw_digest,
+                segment_digests=seg_digests,
             )
         return None
 
@@ -405,6 +448,7 @@ class MultipartAssembler:
                 if any(digest_parts)
                 else ""
             )
+            seg_digests = sorted(b["all_digests"])
             ready.append(
                 (
                     slot,
@@ -414,6 +458,7 @@ class MultipartAssembler:
                         timestamp=b["timestamp"],
                         storage_indices=indices,
                         raw_digest=raw_digest,
+                        segment_digests=seg_digests,
                     ),
                 )
             )

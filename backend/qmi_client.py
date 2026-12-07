@@ -134,18 +134,47 @@ class QmiServiceSocket:
         self._txn = (self._txn % 0xFFFE) + 1
         body = pack_tlvs(tlvs or [])
         hdr = struct.pack("<BHHH", 0x00, txn, msg_id, len(body))
-        self.sock.sendto(hdr + body, (self.node, self.port))
-        deadline = time.monotonic() + (self.sock.gettimeout() or 8.0)
-        while time.monotonic() < deadline:
-            pkt, _ = self.sock.recvfrom(16384)
-            if len(pkt) < 7:
-                continue
-            flags, rtxn, rmsg, rlen = struct.unpack_from("<BHHH", pkt, 0)
-            if flags == 0x02 and rtxn == txn and rmsg == msg_id:
-                parsed = parse_tlvs(pkt[7 : 7 + rlen])
-                rc, err = struct.unpack("<HH", parsed[0x02]) if 0x02 in parsed else (1, 0xFFFF)
-                return rc, err, parsed
-        raise TimeoutError(f"QMI svc={self.service_id} msg=0x{msg_id:04x} timed out")
+        orig_timeout = self.sock.gettimeout()
+        effective_timeout = orig_timeout if orig_timeout is not None and orig_timeout > 0 else 8.0
+        try:
+            self.sock.sendto(hdr + body, (self.node, self.port))
+        except OSError:
+            invalidate_qrtr_cache()
+            raise
+
+        deadline = time.monotonic() + effective_timeout
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    invalidate_qrtr_cache()
+                    raise TimeoutError(f"QMI svc={self.service_id} msg=0x{msg_id:04x} timed out")
+                self.sock.settimeout(remaining)
+                try:
+                    pkt, _ = self.sock.recvfrom(16384)
+                except socket.timeout as exc:
+                    invalidate_qrtr_cache()
+                    raise TimeoutError(
+                        f"QMI svc={self.service_id} msg=0x{msg_id:04x} timed out"
+                    ) from exc
+                except OSError:
+                    invalidate_qrtr_cache()
+                    raise
+                if len(pkt) < 7:
+                    continue
+                flags, rtxn, rmsg, rlen = struct.unpack_from("<BHHH", pkt, 0)
+                if flags == 0x02 and rtxn == txn and rmsg == msg_id:
+                    parsed = parse_tlvs(pkt[7 : 7 + rlen])
+                    if 0x02 in parsed and len(parsed[0x02]) >= 4:
+                        rc, err = struct.unpack_from("<HH", parsed[0x02], 0)
+                    else:
+                        rc, err = (1, 0xFFFF)
+                    return rc, err, parsed
+        finally:
+            try:
+                self.sock.settimeout(orig_timeout)
+            except OSError:
+                pass
 
     def recv_indication(self, timeout: float = 0.5) -> tuple[int, dict[int, bytes]] | None:
         old_timeout = self.sock.gettimeout()
@@ -222,9 +251,12 @@ def query_nas_slot_status(slot: int, node: int = NODE_MPSS) -> dict[str, Any]:
             elif 0x14 in res_si and len(res_si[0x14]) >= 6:
                 rat = "4G LTE"
                 _rssi, rsrq_b, rsrp_v, snr_raw = struct.unpack_from("<bbhh", res_si[0x14], 0)
-                rsrp = rsrp_v
-                rsrq = rsrq_b
-                snr = round(snr_raw / 10.0, 1)
+                if rsrp_v != -32768 and -160 <= rsrp_v <= 0:
+                    rsrp = rsrp_v
+                if rsrq_b != -128 and -40 <= rsrq_b <= 0:
+                    rsrq = rsrq_b
+                if snr_raw != -32768 and -500 <= snr_raw <= 500:
+                    snr = round(snr_raw / 10.0, 1)
 
         return {
             "registration": reg_state,
@@ -255,16 +287,22 @@ def _decode_ef_msisdn_record(raw: bytes) -> str:
     ton_npi = tail[1]
     bcd = tail[2 : 2 + (bcd_len - 1)]
     digits: list[str] = []
+    done = False
     for byte in bcd:
         lo = byte & 0x0F
         hi = (byte >> 4) & 0x0F
         for nib in (lo, hi):
+            if nib == 0x0F:
+                done = True
+                break
             if nib <= 9:
                 digits.append(str(nib))
             elif nib == 0x0A:
                 digits.append("*")
             elif nib == 0x0B:
                 digits.append("#")
+        if done:
+            break
     number = "".join(digits)
     if not number:
         return ""

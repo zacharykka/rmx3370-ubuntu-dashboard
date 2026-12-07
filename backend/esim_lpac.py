@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import select
 import struct
 import subprocess
@@ -35,7 +36,7 @@ class QmiUimApduBridge:
         if aid_bytes:
             tlvs.append((0x10, struct.pack("<B", len(aid_bytes)) + aid_bytes))
         rc, err, res = self.client.rpc(0x0042, tlvs)
-        if rc != 0 or 0x10 not in res:
+        if rc != 0 or 0x10 not in res or len(res[0x10]) < 1:
             raise RuntimeError(f"QMI UIM open logical channel failed (rc={rc}, err=0x{err:x})")
         self.active_channel = res[0x10][0]
         return self.active_channel
@@ -55,7 +56,7 @@ class QmiUimApduBridge:
             (0x10, struct.pack("<B", self.active_channel)),
         ]
         rc, err, res = self.client.rpc(0x003B, tlvs)
-        if rc != 0 or 0x10 not in res:
+        if rc != 0 or 0x10 not in res or len(res[0x10]) < 2:
             raise RuntimeError(f"QMI UIM send APDU failed (rc={rc}, err=0x{err:x})")
         resp_len, = struct.unpack_from("<H", res[0x10], 0)
         return res[0x10][2 : 2 + resp_len]
@@ -82,6 +83,8 @@ class EsimManager:
 
     def overview(self, slot: int = 1, force_refresh: bool = False) -> dict[str, Any]:
         """Return combined {slot, chip, profiles, notifications} with 60s success / 3s error caching."""
+        if slot not in (1, 2):
+            raise ValueError("slot must be 1 or 2")
         now = time.monotonic()
         if not force_refresh:
             with self._cache_lock:
@@ -356,6 +359,24 @@ class EsimManager:
         available = ", ".join(f"Slot {s}:{self._profile_label(p)}" for s, p in candidates) or "无"
         raise LookupError(f"未找到名为 '{nickname.strip()}' 的 eSIM Profile（可用: {available}）")
 
+    @staticmethod
+    def _validate_iccid(iccid: str) -> str:
+        cleaned = iccid.strip()
+        if not re.fullmatch(r"[0-9A-Fa-f]{10,22}", cleaned):
+            raise ValueError("Invalid ICCID format (expected 10-22 hex digits)")
+        return cleaned
+
+    @staticmethod
+    def _validate_cli_arg(value: str, field_name: str, allow_empty: bool = False) -> str:
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+            raise ValueError(f"{field_name} cannot contain control characters")
+        cleaned = value.strip()
+        if not cleaned and not allow_empty:
+            raise ValueError(f"{field_name} is required")
+        if cleaned.startswith("-"):
+            raise ValueError(f"{field_name} cannot start with '-'")
+        return cleaned
+
     def download_profile(
         self,
         activation_code: str,
@@ -363,20 +384,19 @@ class EsimManager:
         confirmation_code: str = "",
         imei: str = "",
     ) -> dict[str, Any]:
-        code = activation_code.strip()
-        if not code:
-            raise ValueError("Activation code is required")
+        code = self._validate_cli_arg(activation_code, "Activation code")
         args = ["profile", "download", "-a", code]
         if confirmation_code.strip():
-            args.extend(["-c", confirmation_code.strip()])
+            args.extend(["-c", self._validate_cli_arg(confirmation_code, "Confirmation code")])
         if imei.strip():
-            args.extend(["-i", imei.strip()])
+            args.extend(["-i", self._validate_cli_arg(imei, "IMEI")])
         res = self._run_lpac(args, slot=slot, timeout=180)
         self.invalidate_cache(slot)
         return res
 
     def enable_profile(self, iccid: str, slot: int = 1, refresh: bool = True) -> dict[str, Any]:
-        args = ["profile", "enable", iccid.strip()]
+        clean_iccid = self._validate_iccid(iccid)
+        args = ["profile", "enable", clean_iccid]
         if not refresh:
             args.append("--no-refresh")
         res = self._run_lpac(args, slot=slot, timeout=30)
@@ -384,7 +404,8 @@ class EsimManager:
         return res
 
     def disable_profile(self, iccid: str, slot: int = 1, refresh: bool = True) -> dict[str, Any]:
-        args = ["profile", "disable", iccid.strip()]
+        clean_iccid = self._validate_iccid(iccid)
+        args = ["profile", "disable", clean_iccid]
         if not refresh:
             args.append("--no-refresh")
         res = self._run_lpac(args, slot=slot, timeout=30)
@@ -392,13 +413,16 @@ class EsimManager:
         return res
 
     def delete_profile(self, iccid: str, slot: int = 1) -> dict[str, Any]:
-        res = self._run_lpac(["profile", "delete", iccid.strip()], slot=slot, timeout=30)
+        clean_iccid = self._validate_iccid(iccid)
+        res = self._run_lpac(["profile", "delete", clean_iccid], slot=slot, timeout=30)
         self.invalidate_cache(slot)
         return res
 
     def set_nickname(self, iccid: str, nickname: str, slot: int = 1) -> dict[str, Any]:
+        clean_iccid = self._validate_iccid(iccid)
+        clean_nick = self._validate_cli_arg(nickname, "Nickname", allow_empty=True)
         res = self._run_lpac(
-            ["profile", "nickname", iccid.strip(), nickname.strip()], slot=slot, timeout=20
+            ["profile", "nickname", clean_iccid, clean_nick], slot=slot, timeout=20
         )
         self.invalidate_cache(slot)
         return res
@@ -412,6 +436,8 @@ class EsimManager:
     ) -> dict[str, Any]:
         args = ["notification", "process"]
         if seq_number is not None:
+            if seq_number < 0:
+                raise ValueError("seq_number must be non-negative")
             args.append(str(seq_number))
         else:
             args.append("-a")
@@ -422,6 +448,8 @@ class EsimManager:
         return res
 
     def remove_notification(self, seq_number: int, slot: int = 1) -> dict[str, Any]:
+        if seq_number < 0:
+            raise ValueError("seq_number must be non-negative")
         res = self._run_lpac(["notification", "remove", str(seq_number)], slot=slot, timeout=20)
         self.invalidate_cache(slot)
         return res

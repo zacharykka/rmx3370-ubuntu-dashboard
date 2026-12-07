@@ -24,15 +24,23 @@ export const Sparkline: React.FC<Props> = ({
   const lo = min;
   const span = Math.max(hi - lo, 0.001);
 
-  const points = data.map((val, idx) => {
-    const x = data.length === 1 ? width : (idx / (data.length - 1)) * width;
-    const clamped = Math.max(lo, Math.min(hi, val));
-    const y = height - ((clamped - lo) / span) * (height - 6) - 3;
-    return `${x.toFixed(1)},${y.toFixed(1)}`;
-  });
-
-  const polyline = points.join(" ");
-  const area = `0,${height} ${polyline} ${width},${height}`;
+  let polyline: string;
+  let area: string;
+  if (data.length === 1) {
+    const clamped = Math.max(lo, Math.min(hi, data[0]));
+    const y = (height - ((clamped - lo) / span) * (height - 6) - 3).toFixed(1);
+    polyline = `0,${y} ${width},${y}`;
+    area = `0,${height} 0,${y} ${width},${y} ${width},${height}`;
+  } else {
+    const points = data.map((val, idx) => {
+      const x = (idx / (data.length - 1)) * width;
+      const clamped = Math.max(lo, Math.min(hi, val));
+      const y = height - ((clamped - lo) / span) * (height - 6) - 3;
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    });
+    polyline = points.join(" ");
+    area = `0,${height} ${polyline} ${width},${height}`;
+  }
 
   return (
     <svg

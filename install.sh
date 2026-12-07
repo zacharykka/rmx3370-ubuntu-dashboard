@@ -69,7 +69,8 @@ fi
 
 install -m 0644 "$SCRIPT_DIR/systemd/rmx3370-dashboard.service" /etc/systemd/system/rmx3370-dashboard.service
 systemctl daemon-reload
-systemctl enable --now rmx3370-dashboard.service
+systemctl enable rmx3370-dashboard.service
+systemctl restart rmx3370-dashboard.service
 
 echo ""
 echo "RMX3370 Dashboard is running on http://$(hostname -I | awk '{print $1}'):8088"

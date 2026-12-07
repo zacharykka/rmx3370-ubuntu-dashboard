@@ -26,11 +26,15 @@ export const HardwareTab: React.FC<Props> = ({ telemetry, onConfirm, onToast }) 
 
   const handleDesktop = async (action: "start" | "stop") => {
     try {
-      await apiRequest("/api/hardware/desktop", {
+      const res = await apiRequest<{ ok: boolean; output?: string }>("/api/hardware/desktop", {
         method: "POST",
         body: JSON.stringify({ action }),
       });
-      onToast(action === "start" ? "Phosh 桌面已启动并点亮屏幕" : "桌面已关闭，OLED 已断电");
+      if (res.ok) {
+        onToast(action === "start" ? "Phosh 桌面已启动并点亮屏幕" : "桌面已关闭，OLED 已断电");
+      } else {
+        onToast(res.output ? `桌面控制失败：${res.output}` : "桌面电源控制执行失败", "err");
+      }
     } catch (err) {
       onToast((err as Error).message, "err");
     }

@@ -75,15 +75,23 @@ export default function App() {
     return () => clearTimeout(t);
   }, [toast]);
 
+  const clearSessionState = React.useCallback((errorMessage?: string) => {
+    setAuthenticated(false);
+    setStreamConnected(false);
+    setTelemetry(null);
+    setConfirmState(null);
+    setConfirmBusy(false);
+    if (errorMessage) {
+      setLoginError(errorMessage);
+    }
+  }, []);
+
   React.useEffect(() => {
     setUnauthorizedHandler(() => {
-      setAuthenticated(false);
-      setStreamConnected(false);
-      setTelemetry(null);
-      setLoginError("登录会话已过期，请重新登录");
+      clearSessionState("登录会话已过期，请重新登录");
     });
     return () => setUnauthorizedHandler(null);
-  }, []);
+  }, [clearSessionState]);
 
   React.useEffect(() => {
     apiRequest<{ authenticated: boolean }>("/api/auth/me")
@@ -112,16 +120,14 @@ export default function App() {
         apiRequest<{ authenticated: boolean }>("/api/auth/me")
           .then((res) => {
             if (!res.authenticated) {
-              setAuthenticated(false);
-              setTelemetry(null);
-              setLoginError("登录会话已过期，请重新登录");
+              clearSessionState("登录会话已过期，请重新登录");
             }
           })
           .catch(() => {});
       }
     };
     return () => es.close();
-  }, [authenticated]);
+  }, [authenticated, clearSessionState]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -143,8 +149,7 @@ export default function App() {
 
   const handleLogout = async () => {
     await apiRequest("/api/auth/logout", { method: "POST" }).catch(() => {});
-    setAuthenticated(false);
-    setTelemetry(null);
+    clearSessionState();
   };
 
   const openConfirm = React.useCallback((state: ConfirmState) => {

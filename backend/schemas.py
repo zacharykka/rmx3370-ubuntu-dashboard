@@ -49,7 +49,7 @@ class EsimDownloadRequest(BaseModel):
 
 class EsimProfileActionRequest(BaseModel):
     slot: int = Field(default=1, ge=1, le=2)
-    iccid: str = Field(min_length=10, max_length=32)
+    iccid: str = Field(min_length=10, max_length=22, pattern="^[0-9A-Fa-f]{10,22}$")
     nickname: str = Field(default="", max_length=64)
     refresh: bool = True
 
@@ -57,14 +57,14 @@ class EsimProfileActionRequest(BaseModel):
 class EsimProfileSwitchRequest(BaseModel):
     slot: int | None = Field(default=None, ge=1, le=2)
     nickname: str = Field(default="", max_length=64)
-    iccid: str = Field(default="", max_length=32)
+    iccid: str = Field(default="", max_length=22, pattern="^$|^[0-9A-Fa-f]{10,22}$")
     refresh: bool = True
     force: bool = False
 
 
 class EsimNotificationRequest(BaseModel):
     slot: int = Field(default=1, ge=1, le=2)
-    seq_number: int | None = None
+    seq_number: int | None = Field(default=None, ge=0)
     remove: bool = True
 
 

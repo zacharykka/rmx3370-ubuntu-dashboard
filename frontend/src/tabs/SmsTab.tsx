@@ -18,14 +18,21 @@ export const SmsTab: React.FC<Props> = ({ onConfirm, onToast }) => {
   const [freshIds, setFreshIds] = React.useState<number[]>([]);
   const [slotFilter, setSlotFilter] = React.useState<number>(0);
   const [search, setSearch] = React.useState("");
+  const [debouncedSearch, setDebouncedSearch] = React.useState("");
   const [loading, setLoading] = React.useState(false);
 
   const initializedRef = React.useRef(false);
   const maxSeenIdRef = React.useRef(0);
   const freshTimersRef = React.useRef<Record<number, number>>({});
+  const smsReqIdRef = React.useRef(0);
 
   const [rules, setRules] = React.useState<ForwardRule[]>([]);
   const [logs, setLogs] = React.useState<ForwardLog[]>([]);
+
+  React.useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedSearch(search), 250);
+    return () => window.clearTimeout(timer);
+  }, [search]);
 
   const markFresh = React.useCallback((ids: number[]) => {
     if (ids.length === 0) return;
@@ -57,12 +64,14 @@ export const SmsTab: React.FC<Props> = ({ onConfirm, onToast }) => {
 
   const loadSms = React.useCallback(
     async (opts?: { silent?: boolean }) => {
+      const reqId = ++smsReqIdRef.current;
       if (!opts?.silent) setLoading(true);
       try {
         const qs = new URLSearchParams();
         if (slotFilter in { 1: 1, 2: 1 }) qs.set("slot", String(slotFilter));
-        if (search.trim()) qs.set("search", search.trim());
+        if (debouncedSearch.trim()) qs.set("search", debouncedSearch.trim());
         const res = await apiRequest<{ messages: SmsMessage[] }>(`/api/sms?${qs.toString()}`);
+        if (reqId !== smsReqIdRef.current) return;
         const list = res.messages || [];
 
         const maxId = list.reduce((acc, item) => (item.id > acc ? item.id : acc), 0);
@@ -88,12 +97,13 @@ export const SmsTab: React.FC<Props> = ({ onConfirm, onToast }) => {
 
         setMessages(list);
       } catch (err) {
+        if (reqId !== smsReqIdRef.current) return;
         if (!opts?.silent) onToast((err as Error).message, "err");
       } finally {
-        if (!opts?.silent) setLoading(false);
+        if (!opts?.silent && reqId === smsReqIdRef.current) setLoading(false);
       }
     },
-    [slotFilter, search, onToast, markFresh]
+    [slotFilter, debouncedSearch, onToast, markFresh]
   );
 
   const loadForwarding = React.useCallback(async () => {
@@ -111,8 +121,11 @@ export const SmsTab: React.FC<Props> = ({ onConfirm, onToast }) => {
 
   React.useEffect(() => {
     void loadSms();
+  }, [loadSms]);
+
+  React.useEffect(() => {
     void loadForwarding();
-  }, [loadSms, loadForwarding]);
+  }, [loadForwarding]);
 
   // Silently poll every 4s while on SMS tab so newly received SMS animate in immediately
   React.useEffect(() => {

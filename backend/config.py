@@ -7,6 +7,7 @@ import hmac
 import json
 import os
 import secrets
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +59,7 @@ def resolve_config_path() -> Path:
 
 class DashboardConfig:
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self.path = resolve_config_path()
         self.data_dir = DEFAULT_DATA_DIR
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -103,35 +105,75 @@ class DashboardConfig:
             if key not in self.values:
                 self.values[key] = default_value
                 changed = True
+        if not str(self.values.get("secret_key") or "").strip():
+            self.values["secret_key"] = secrets.token_hex(32)
+            changed = True
         if changed:
             self.save()
 
     def save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self.path.with_suffix(".tmp")
-        tmp_path.write_text(json.dumps(self.values, indent=2) + "\n", encoding="utf-8")
-        os.chmod(tmp_path, 0o600)
-        tmp_path.replace(self.path)
+        with self._lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            payload = (json.dumps(self.values, indent=2) + "\n").encode("utf-8")
+            tmp_path = self.path.with_name(
+                f".{self.path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+            )
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError:
+                    pass
+                view = memoryview(payload)
+                written = 0
+                while written < len(view):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError("Short write saving config")
+                    written += n
+                os.fsync(fd)
+            except BaseException:
+                os.close(fd)
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+            os.close(fd)
+            try:
+                os.replace(tmp_path, self.path)
+            except BaseException:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
 
     def get(self, key: str, default: Any = None) -> Any:
-        return self.values.get(key, default)
+        with self._lock:
+            return self.values.get(key, default)
 
     def set_password(self, new_password: str) -> None:
-        self.values["password_hash"] = hash_password(new_password)
-        self.values["secret_key"] = secrets.token_hex(32)
-        self.save()
+        with self._lock:
+            self.values["password_hash"] = hash_password(new_password)
+            self.values["secret_key"] = secrets.token_hex(32)
+            self.save()
 
     def get_api_key(self) -> str:
-        return str(self.values.get("api_key") or "").strip()
+        with self._lock:
+            return str(self.values.get("api_key") or "").strip()
 
     def set_api_key(self, api_key: str) -> str:
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in api_key):
+            raise ValueError("API Key 不能包含换行或控制字符")
         cleaned = api_key.strip()
         if cleaned and len(cleaned) < 16:
             raise ValueError("API Key 长度至少需要 16 位")
         if len(cleaned) > 128:
             raise ValueError("API Key 长度不能超过 128 位")
-        self.values["api_key"] = cleaned
-        self.save()
+        with self._lock:
+            self.values["api_key"] = cleaned
+            self.save()
         return cleaned
 
     def generate_api_key(self) -> str:

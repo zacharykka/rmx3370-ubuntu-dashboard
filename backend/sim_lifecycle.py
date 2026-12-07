@@ -7,7 +7,8 @@ import re
 import subprocess
 import threading
 import time
-from typing import Any, Callable
+from contextlib import contextmanager
+from typing import Any, Callable, Iterator
 
 from .qmi_client import (
     NODE_MPSS,
@@ -117,9 +118,25 @@ class SimLifecycleManager:
         self._stop_event = stop_event or threading.Event()
         self._on_invalidate_cache = on_invalidate_cache or (lambda: None)
         self._on_force_refresh = on_force_refresh
+        self._switch_lock = threading.Lock()
+        self._switch_count = 0
         self.profile_switch_active = threading.Event()
         self._provision_lock = threading.Lock()
         self._uim_thread: threading.Thread | None = None
+
+    @contextmanager
+    def suppress_uim_monitor(self) -> Iterator[None]:
+        """Reference-counted guard suppressing UIM auto-recovery during concurrent eSIM switches."""
+        with self._switch_lock:
+            self._switch_count += 1
+            self.profile_switch_active.set()
+        try:
+            yield
+        finally:
+            with self._switch_lock:
+                self._switch_count = max(0, self._switch_count - 1)
+                if self._switch_count == 0:
+                    self.profile_switch_active.clear()
 
     def start_uim_monitor(self) -> None:
         if self._uim_thread and self._uim_thread.is_alive():
@@ -255,49 +272,50 @@ class SimLifecycleManager:
         """Activate Primary/Secondary GW provisioning session on SDX55M after a SIM/eSIM swap."""
         if slot not in (1, 2):
             return False
-        ensure_mhi0_qrtr(self.node)
-        sess_label = "Primary GW:" if slot == 1 else "Secondary GW:"
-        sess_type = "primary-gw-provisioning" if slot == 1 else "secondary-gw-provisioning"
+        with self._provision_lock:
+            ensure_mhi0_qrtr(self.node)
+            sess_label = "Primary GW:" if slot == 1 else "Secondary GW:"
+            sess_type = "primary-gw-provisioning" if slot == 1 else "secondary-gw-provisioning"
 
-        deadline = time.monotonic() + max(0.5, wait_seconds)
-        while True:
-            res = run_cmd(["qmicli", "-d", f"qrtr://{self.node}", "--uim-get-card-status"], timeout=6.0)
-            if res.returncode == 0:
-                txt = res.stdout
-                session_missing = (
-                    f"{sess_label}   session doesn't exist" in txt
-                    or f"{sess_label} session doesn't exist" in txt
-                )
-                if not session_missing:
-                    self.ensure_dms_online()
-                    return True
-                aid = extract_slot_usim_aid(txt, slot)
-                if aid:
-                    logger.info(
-                        "Activating %s on Slot %d (AID %s...)", sess_type, slot, aid[:14]
+            deadline = time.monotonic() + max(0.5, wait_seconds)
+            while True:
+                res = run_cmd(["qmicli", "-d", f"qrtr://{self.node}", "--uim-get-card-status"], timeout=6.0)
+                if res.returncode == 0:
+                    txt = res.stdout
+                    session_missing = (
+                        f"{sess_label}   session doesn't exist" in txt
+                        or f"{sess_label} session doesn't exist" in txt
                     )
-                    act = run_cmd(
-                        [
-                            "qmicli",
-                            "-d",
-                            f"qrtr://{self.node}",
-                            f"--uim-change-provisioning-session=slot={slot},activate=yes,session-type={sess_type},aid={aid}",
-                        ],
-                        timeout=8.0,
-                    )
-                    if act.returncode == 0:
-                        time.sleep(1.5)
+                    if not session_missing:
                         self.ensure_dms_online()
                         return True
-                    logger.warning(
-                        "Failed to activate %s on Slot %d: %s",
-                        sess_type,
-                        slot,
-                        (act.stdout + " " + act.stderr).strip(),
-                    )
-            if time.monotonic() >= deadline:
-                return False
-            time.sleep(0.5)
+                    aid = extract_slot_usim_aid(txt, slot)
+                    if aid:
+                        logger.info(
+                            "Activating %s on Slot %d (AID %s...)", sess_type, slot, aid[:14]
+                        )
+                        act = run_cmd(
+                            [
+                                "qmicli",
+                                "-d",
+                                f"qrtr://{self.node}",
+                                f"--uim-change-provisioning-session=slot={slot},activate=yes,session-type={sess_type},aid={aid}",
+                            ],
+                            timeout=8.0,
+                        )
+                        if act.returncode == 0:
+                            time.sleep(1.5)
+                            self.ensure_dms_online()
+                            return True
+                        logger.warning(
+                            "Failed to activate %s on Slot %d: %s",
+                            sess_type,
+                            slot,
+                            (act.stdout + " " + act.stderr).strip(),
+                        )
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.5)
 
     def _slot_change_settled(
         self,
@@ -349,8 +367,7 @@ class SimLifecycleManager:
         prev_msisdn: str = "",
     ) -> None:
         """Ensure SDX55M reloads the eUICC profile, activates its GW session, and flushes cached MSISDN."""
-        self.profile_switch_active.set()
-        try:
+        with self.suppress_uim_monitor():
             self._on_invalidate_cache()
             target = normalize_iccid(expected_iccid) if expected_iccid else ""
             disabled = normalize_iccid(disabled_iccid) if disabled_iccid else ""
@@ -418,8 +435,6 @@ class SimLifecycleManager:
 
             self.ensure_dms_online()
             self._on_invalidate_cache()
-        finally:
-            self.profile_switch_active.clear()
         if self._on_force_refresh:
             try:
                 self._on_force_refresh()

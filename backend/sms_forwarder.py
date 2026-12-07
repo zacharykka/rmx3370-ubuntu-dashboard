@@ -27,6 +27,22 @@ SUPPORTED_CHANNELS = (
 )
 
 
+def _parse_bool(value: Any, default: bool = True) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off", ""):
+            return False
+    return default
+
+
 class SmsForwarder:
     RETRY_BACKOFF_SECONDS = (15.0, 60.0, 180.0, 600.0, 1800.0)
 
@@ -123,7 +139,9 @@ class SmsForwarder:
             if channel == "telegram":
                 token = str(cfg.get("bot_token", "")).strip()
                 chat_id = str(cfg.get("chat_id", "")).strip()
-                api_base = str(cfg.get("api_base", "https://api.telegram.org")).rstrip("/")
+                api_base = (
+                    str(cfg.get("api_base") or "").strip() or "https://api.telegram.org"
+                ).rstrip("/")
                 if not token or not chat_id:
                     return False, "Missing Telegram bot_token or chat_id"
                 resp = requests.post(
@@ -142,14 +160,16 @@ class SmsForwarder:
                 return True, f"HTTP {resp.status_code}"
 
             if channel == "bark":
-                server = str(cfg.get("server_url", "https://api.day.app")).rstrip("/")
+                server = (
+                    str(cfg.get("server_url") or "").strip() or "https://api.day.app"
+                ).rstrip("/")
                 device_key = str(cfg.get("device_key", "")).strip()
                 if not device_key:
                     return False, "Missing Bark device_key"
                 payload = {
                     "title": title,
                     "body": sms.get("text", ""),
-                    "group": cfg.get("group", "RMX3370-SMS"),
+                    "group": str(cfg.get("group") or "").strip() or "RMX3370-SMS",
                 }
                 resp = requests.post(f"{server}/{urllib.parse.quote(device_key)}", json=payload, timeout=timeout)
                 resp.raise_for_status()
@@ -220,11 +240,12 @@ class SmsForwarder:
 
             if channel == "smtp":
                 host = str(cfg.get("host", "")).strip()
-                port = int(cfg.get("port", 465))
+                use_ssl = _parse_bool(cfg.get("use_ssl"), default=True)
+                raw_port = str(cfg.get("port") or "").strip()
+                port = int(raw_port) if raw_port else (465 if use_ssl else 587)
                 username = str(cfg.get("username", "")).strip()
                 password = str(cfg.get("password", "")).strip()
                 to_addr = str(cfg.get("to", "")).strip()
-                use_ssl = bool(cfg.get("use_ssl", True))
                 if not host or not to_addr:
                     return False, "Missing SMTP host or recipient address"
                 email_msg = EmailMessage()

@@ -69,7 +69,13 @@ export const ForwardRulesPanel: React.FC<Props> = ({
         strCfg[k] = String(v);
       }
     }
-    const useSsl = rawCfg.use_ssl === undefined ? true : Boolean(rawCfg.use_ssl);
+    const rawUseSsl = rawCfg.use_ssl;
+    const useSsl =
+      rawUseSsl === undefined || rawUseSsl === null
+        ? true
+        : typeof rawUseSsl === "string"
+          ? !["0", "false", "no", "off", ""].includes(rawUseSsl.trim().toLowerCase())
+          : Boolean(rawUseSsl);
     if (rule.channel === "smtp" && !strCfg.port) {
       strCfg.port = useSsl ? "465" : "587";
     }
@@ -87,7 +93,13 @@ export const ForwardRulesPanel: React.FC<Props> = ({
   };
 
   const buildPayloadConfig = (): Record<string, unknown> => {
-    const out: Record<string, unknown> = { ...ruleForm.config };
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(ruleForm.config)) {
+      const trimmed = v.trim();
+      if (trimmed) {
+        out[k] = trimmed;
+      }
+    }
     if (ruleForm.channel === "smtp") {
       const parsedPort = Number(ruleForm.config.port);
       out.port =

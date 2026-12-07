@@ -61,6 +61,7 @@ class DashboardDB:
                     storage_type INTEGER DEFAULT -1,
                     storage_index INTEGER DEFAULT -1,
                     storage_indices TEXT DEFAULT '',
+                    segment_digests TEXT DEFAULT '',
                     direction TEXT NOT NULL,
                     slot INTEGER DEFAULT 1,
                     number TEXT NOT NULL,
@@ -105,6 +106,17 @@ class DashboardDB:
             }
             if "storage_indices" not in cols:
                 conn.execute("ALTER TABLE sms_messages ADD COLUMN storage_indices TEXT DEFAULT ''")
+            if "segment_digests" not in cols:
+                conn.execute("ALTER TABLE sms_messages ADD COLUMN segment_digests TEXT DEFAULT ''")
+
+    def is_deleted_key(self, key: str) -> bool:
+        if not key:
+            return False
+        with self._lock, self._tx() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM deleted_sms_keys WHERE dedup_key = ?", (key,)
+            ).fetchone()
+            return row is not None
 
     def upsert_incoming_sms(
         self,
@@ -119,6 +131,7 @@ class DashboardDB:
         storage_type: int = -1,
         storage_index: int = -1,
         storage_indices: list[int] | None = None,
+        segment_digests: list[str] | None = None,
     ) -> tuple[int, bool]:
         """Insert an incoming SMS if dedup_key is unseen and not previously deleted. Returns (id, is_new)."""
         clean_indices = sorted({int(i) for i in (storage_indices or []) if int(i) >= 0})
@@ -126,6 +139,8 @@ class DashboardDB:
             clean_indices = [int(storage_index)]
         primary_index = clean_indices[0] if clean_indices else storage_index
         indices_csv = ",".join(str(i) for i in clean_indices)
+        clean_digests = sorted({str(d).strip() for d in (segment_digests or []) if str(d).strip()})
+        digests_csv = ",".join(clean_digests)
 
         with self._lock, self._tx() as conn:
             deleted = conn.execute(
@@ -133,6 +148,11 @@ class DashboardDB:
             ).fetchone()
             if deleted:
                 return 0, False
+            for d in clean_digests:
+                if conn.execute(
+                    "SELECT 1 FROM deleted_sms_keys WHERE dedup_key = ?", (f"seg:{d}",)
+                ).fetchone():
+                    return 0, False
             existing = conn.execute(
                 "SELECT id FROM sms_messages WHERE dedup_key = ?", (dedup_key,)
             ).fetchone()
@@ -142,8 +162,8 @@ class DashboardDB:
                 """
                 INSERT INTO sms_messages
                     (dedup_key, source, mm_path, storage_type, storage_index, storage_indices,
-                     direction, slot, number, text, sms_timestamp, state, forwarded, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, 'in', ?, ?, ?, ?, ?, 0, ?)
+                     segment_digests, direction, slot, number, text, sms_timestamp, state, forwarded, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'in', ?, ?, ?, ?, ?, 0, ?)
                 """,
                 (
                     dedup_key,
@@ -152,6 +172,7 @@ class DashboardDB:
                     storage_type,
                     primary_index,
                     indices_csv,
+                    digests_csv,
                     slot,
                     number,
                     text,
@@ -216,8 +237,14 @@ class DashboardDB:
             clauses.append("slot = ?")
             params.append(slot)
         if search.strip():
-            clauses.append("(number LIKE ? OR text LIKE ?)")
-            like = f"%{search.strip()}%"
+            escaped = (
+                search.strip()
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            )
+            clauses.append("(number LIKE ? ESCAPE '\\' OR text LIKE ? ESCAPE '\\')")
+            like = f"%{escaped}%"
             params.extend([like, like])
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(safe_limit)
@@ -247,16 +274,25 @@ class DashboardDB:
             if not row:
                 return None
             record = dict(row)
-            if record.get("direction") == "in" and record.get("dedup_key"):
-                conn.execute(
-                    "INSERT OR REPLACE INTO deleted_sms_keys (dedup_key, deleted_at) VALUES (?, ?)",
-                    (record["dedup_key"], int(time.time())),
-                )
+            if record.get("direction") == "in":
+                now_ts = int(time.time())
+                if record.get("dedup_key"):
+                    conn.execute(
+                        "INSERT OR REPLACE INTO deleted_sms_keys (dedup_key, deleted_at) VALUES (?, ?)",
+                        (record["dedup_key"], now_ts),
+                    )
+                for seg_d in str(record.get("segment_digests") or "").split(","):
+                    seg_d = seg_d.strip()
+                    if seg_d:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO deleted_sms_keys (dedup_key, deleted_at) VALUES (?, ?)",
+                            (f"seg:{seg_d}", now_ts),
+                        )
                 conn.execute(
                     """
                     DELETE FROM deleted_sms_keys
                     WHERE dedup_key NOT IN (
-                        SELECT dedup_key FROM deleted_sms_keys ORDER BY deleted_at DESC LIMIT 2000
+                        SELECT dedup_key FROM deleted_sms_keys ORDER BY deleted_at DESC LIMIT 4000
                     )
                     """
                 )

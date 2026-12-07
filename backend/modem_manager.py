@@ -115,7 +115,9 @@ class ModemController:
             raise ValueError("WWAN slot must be 1 or 2")
         if not (10 <= metric <= 10000):
             raise ValueError("Metric must be between 10 and 10000")
-        clean_apn = re.sub(r'["\'\n\r;`$]', "", apn.strip())
+        clean_apn = apn.strip()
+        if clean_apn and not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", clean_apn):
+            raise ValueError("APN 仅允许字母、数字、点、下划线和连字符（最长 64 位）")
         content = (
             "# Managed by rmx3370-ubuntu-dashboard\n"
             f'WWAN_AUTOSTART={"1" if autostart else "0"}\n'
@@ -187,6 +189,9 @@ class ModemController:
             return "", ""
         logical_slot = entry.get("logical_slot") or slot
         return str(entry.get("iccid") or ""), read_slot_msisdn(logical_slot, node=self.node)
+
+    def suppress_uim_monitor(self):
+        return self._lifecycle.suppress_uim_monitor()
 
     def ensure_dms_online(self) -> bool:
         return self._lifecycle.ensure_dms_online()
@@ -383,6 +388,11 @@ class ModemController:
             basis = f"{slot}|{msg.sender}|notime|{stable_ref}|{msg.text}"
         digest = hashlib.sha256(basis.encode("utf-8")).hexdigest()[:24]
         dedup_key = f"in:{digest}"
+        seg_digests = (
+            list(msg.segment_digests)
+            if msg.segment_digests
+            else ([msg.raw_digest] if msg.raw_digest else [])
+        )
         sms_id, is_new = self.db.upsert_incoming_sms(
             dedup_key=dedup_key,
             number=msg.sender,
@@ -393,6 +403,7 @@ class ModemController:
             storage_type=storage_type,
             storage_index=primary_index,
             storage_indices=indices,
+            segment_digests=seg_digests,
         )
         if is_new:
             logger.info("Received SMS on SIM %d from %s (%d chars)", slot, msg.sender, len(msg.text))
@@ -415,6 +426,15 @@ class ModemController:
                 decoded = decode_sms_deliver_pdu(pdu)
             except Exception as exc:
                 logger.warning("Failed to decode AT SMS PDU (slot=%d idx=%d): %s", slot, mem_idx, exc)
+                continue
+
+            if decoded.raw_digest and self.db.is_deleted_key(f"seg:{decoded.raw_digest}"):
+                # Leftover segment from a deleted multipart SMS whose AT+CMGD failed earlier:
+                # re-attempt modem cleanup and do not re-feed MultipartAssembler.
+                try:
+                    self._at.delete_slot_sms(slot, mem_idx)
+                except Exception as exc:
+                    logger.debug("Retry modem delete for tombstoned idx %d slot %d failed: %s", mem_idx, slot, exc)
                 continue
 
             assembled = self._assembler.feed(slot, decoded, time.monotonic(), mem_index=mem_idx)
@@ -571,5 +591,7 @@ class ModemController:
                 if got_urc:
                     # Immediate sync when +CMTI arrives
                     last_poll = 0.0
+                elif self._at._fd is None:
+                    self._stop_event.wait(0.25)
             except Exception:
                 self._stop_event.wait(1.0)
